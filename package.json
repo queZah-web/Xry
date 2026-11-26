@@ -1,0 +1,9 @@
+{
+  "name": "xryguard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./tests/register.mjs tests/run.mjs",
+    "pack": "rm -f XryGuard.mcpack && cd XryGuard_BP && zip -qr ../XryGuard.mcpack ."
+  }
+}
