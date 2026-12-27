@@ -13,11 +13,12 @@ A thin 3D box and an info plate (labels.py) are then drawn on top.
 """
 import copy, glob, json, math, os, re, shutil, struct, sys, zipfile, zlib
 
-import containers, labels
+import containers, labels, tracers
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT, DIST = os.path.join(ROOT, "pack"), os.path.join(ROOT, "dist")
-VERSION, ENGINE = [2, 0, 0], [1, 26, 70]
+VERSION, ENGINE = [2, 1, 0], [1, 26, 70]
+BP_UUIDS = ("9783bf19-cadc-4341-9f83-84d860550577", "1d9df3d2-6234-4b02-94ed-159e0115ea86")
 UUIDS = "7c0f4b1e-5a0d-4d39-9f5e-2b8c61d7a401", "e3a9d6f2-18c7-4b62-8d14-90f5b7c3e602"
 
 CATEGORY = {}
@@ -183,6 +184,17 @@ def used_materials(rc):
     return set(re.findall(r"\bMaterial\.(\w+)", text))
 
 
+def archive(folder, name):
+    os.makedirs(DIST, exist_ok=True)
+    with zipfile.ZipFile(os.path.join(DIST, name), "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(glob.glob(folder + "/**/*", recursive=True)):
+            if os.path.isfile(f):
+                info = zipfile.ZipInfo(os.path.relpath(f, folder), (2026, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(f, "rb") as src:
+                    z.writestr(info, src.read())
+
+
 class Builder:
     def __init__(self, samples):
         self.rp = os.path.join(samples, "resource_pack")
@@ -285,6 +297,11 @@ class Builder:
                 out += [{main: seen}, {"controller.render.esp.chams.player": seen}]
             if boxes:
                 out += self.add_box(doc, "player", {"": d["geometry"]["default"]}, seen)
+                d["geometry"]["esp_tracer"] = "geometry.esp.tracer"
+                d["animations"]["esp_tracer"] = "animation.esp.tracer"
+                d["scripts"]["animate"].append("esp_tracer")
+                d["scripts"]["pre_animation"] += tracers.script(d["scripts"].get("scale", "1.0"))
+                out.append({"controller.render.esp.tracer": seen})
         d["render_controllers"] = out
         return doc
 
@@ -328,6 +345,7 @@ class Builder:
                                     for bone, _, a, b in EDGES],
                 "ignore_lighting": True}
         self.rc.update(labels.controllers())
+        self.rc["controller.render.esp.tracer"] = tracers.CONTROLLER
 
     def run(self):
         shutil.rmtree(OUT, ignore_errors=True)
@@ -356,14 +374,16 @@ class Builder:
         save("render_controllers/esp.render_controllers.json",
              {"format_version": "1.8.0", "render_controllers": dict(sorted(self.rc.items()))})
         save("models/entity/esp_boxes.geo.json",
-             {"format_version": "1.16.0", "minecraft:geometry": [self.boxes[k] for k in sorted(self.boxes)] + labels.geometry()})
+             {"format_version": "1.16.0", "minecraft:geometry": [self.boxes[k] for k in sorted(self.boxes)] + labels.geometry() + [tracers.geometry()]})
         save("materials/entity.material", {"materials": {
             "version": "1.0.0", **containers.MATERIALS, **dict(sorted(self.materials.items())),
             "esp_box:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always"},
             "esp_label:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always",
                                             "+samplerStates": [{"samplerIndex": 0, "textureFilter": "Bilinear"}]},
             "esp_chams:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always"}}})
-        save("animations/esp.animation.json", labels.animations())
+        anims = labels.animations()
+        anims["animations"]["animation.esp.tracer"] = tracers.animation()
+        save("animations/esp.animation.json", anims)
         save("animation_controllers/esp.animation_controllers.json", {"format_version": "1.10.0", "animation_controllers": {
             "controller.animation.esp.label": {"initial_state": "default", "states": {"default": {"animations": ["esp_label"]}}}}})
         labels.textures(OUT, self.plates)
@@ -383,19 +403,26 @@ class Builder:
                 ("all", "§bEverything §7(players, monsters, animals)"),
                 ("monsters", "§cPlayers + monsters §7(no animals)"),
                 ("no_players", "§eNo players §7(fair PvP)"),
-                ("clean", "§fClean §7(no boxes or plates)"),
+                ("clean", "§fClean §7(no boxes, plates or tracers)"),
                 ("chams", "§dChams §7(solid colour, max compatibility)"))]})
         save("subpacks/all/info.json", {"note": "Uses the main pack files unchanged."})
         icon = os.path.join(ROOT, "tools", "pack_icon.png")
         if os.path.exists(icon):
             shutil.copy(icon, os.path.join(OUT, "pack_icon.png"))
-        os.makedirs(DIST, exist_ok=True)
-        with zipfile.ZipFile(os.path.join(DIST, "XRY-Mob-ESP.mcpack"), "w", zipfile.ZIP_DEFLATED) as z:
-            for f in sorted(glob.glob(OUT + "/**/*", recursive=True)):
-                if os.path.isfile(f):
-                    info = zipfile.ZipInfo(os.path.relpath(f, OUT), (2026, 1, 1, 0, 0, 0))
-                    info.compress_type = zipfile.ZIP_DEFLATED
-                    z.writestr(info, open(f, "rb").read())
+        archive(OUT, "XRY-Mob-ESP.mcpack")
+        behavior = os.path.join(ROOT, "pack_bp")
+        shutil.rmtree(behavior, ignore_errors=True)
+        shutil.copytree(os.path.join(ROOT, "behavior"), behavior)
+        if os.path.exists(icon):
+            shutil.copy(icon, behavior)
+        with open(behavior + "/manifest.json", "w", encoding="utf-8") as f:
+            json.dump({"format_version": 2,
+                       "header": {"name": "§l§cXRY §fNearest Player", "uuid": BP_UUIDS[0], "version": VERSION,
+                                  "description": "§7Feeds the nearest-player panel of XRY Mob ESP", "min_engine_version": ENGINE},
+                       "modules": [{"type": "script", "language": "javascript", "entry": "scripts/main.js",
+                                    "uuid": BP_UUIDS[1], "version": VERSION}],
+                       "dependencies": [{"module_name": "@minecraft/server", "version": "2.0.0"}]}, f, ensure_ascii=False, indent=1)
+        archive(behavior, "XRY-Nearest-Player-BP.mcpack")
         print(len(docs) + 1, "entity files,", len(self.rc), "controllers,", len(self.materials) + 3, "materials,",
               len(self.boxes), "boxes,", painted, "container textures")
 
