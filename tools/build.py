@@ -13,9 +13,11 @@ A 3D box and segmented health pillars are then drawn on top.
 """
 import copy, glob, json, math, os, re, shutil, struct, sys, zipfile, zlib
 
+import containers
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT, DIST = os.path.join(ROOT, "pack"), os.path.join(ROOT, "dist")
-VERSION, ENGINE = [1, 0, 0], [1, 26, 70]
+VERSION, ENGINE = [1, 1, 0], [1, 26, 70]
 UUIDS = "7c0f4b1e-5a0d-4d39-9f5e-2b8c61d7a401", "e3a9d6f2-18c7-4b62-8d14-90f5b7c3e602"
 
 CATEGORY = {}
@@ -302,14 +304,15 @@ class Builder:
         save("models/entity/esp_boxes.geo.json",
              {"format_version": "1.16.0", "minecraft:geometry": [g for k in sorted(self.boxes) for g in self.boxes[k]]})
         save("materials/entity.material", {"materials": {
-            "version": "1.0.0", **dict(sorted(self.materials.items())),
+            "version": "1.0.0", **containers.MATERIALS, **dict(sorted(self.materials.items())),
             "esp_box:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always"},
             "esp_chams:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always"}}})
         for k, c in {**COLORS, **{"hp_" + k: c for k, c in HP.items()}}.items():
             png(f"textures/esp/{k}.png", 16, lambda x, y: (*c, 255))
+        painted = containers.build(self.rp, OUT)
         save("manifest.json", {
             "format_version": 2,
-            "header": {"name": "§l§cXRY §fMob ESP", "description": "§7See mobs through walls §8| §f1.26.70+",
+            "header": {"name": "§l§cXRY §fMob ESP", "description": "§7See mobs, chests & shulkers through walls §8| §f1.26.70+",
                        "uuid": UUIDS[0], "version": VERSION, "min_engine_version": ENGINE},
             "modules": [{"type": "resources", "uuid": UUIDS[1], "version": VERSION}],
             "subpacks": [
@@ -329,7 +332,7 @@ class Builder:
                     info.compress_type = zipfile.ZIP_DEFLATED
                     z.writestr(info, open(f, "rb").read())
         print(len(docs), "entity files,", len(self.rc), "controllers,", len(self.materials) + 2, "materials,",
-              len(self.boxes), "boxes")
+              len(self.boxes), "boxes,", painted, "container textures")
 
 
 if __name__ == "__main__":

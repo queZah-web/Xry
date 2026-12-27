@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
         vanilla_mats |= set(load(f)["minecraft:client_entity"]["description"].get("materials", {}).values())
     mats = load(t + "/materials/entity.material")["materials"]
     for k in mats:
-        if ":" in k and k.split(":")[1] not in vanilla_mats | {"entity_alphablend"}:
+        if ":" in k and k.split(":")[1] not in vanilla_mats | {"entity_alphablend", "entity", "entity_alphatest"}:
             errors.append(f"material parent {k}")
     known = vanilla_mats | {k.split(":")[0] for k in mats}
     manifest = load(t + "/manifest.json")
