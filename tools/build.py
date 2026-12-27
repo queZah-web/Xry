@@ -17,7 +17,7 @@ import containers
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT, DIST = os.path.join(ROOT, "pack"), os.path.join(ROOT, "dist")
-VERSION, ENGINE = [1, 1, 0], [1, 26, 70]
+VERSION, ENGINE = [1, 2, 0], [1, 26, 70]
 UUIDS = "7c0f4b1e-5a0d-4d39-9f5e-2b8c61d7a401", "e3a9d6f2-18c7-4b62-8d14-90f5b7c3e602"
 
 CATEGORY = {}
@@ -38,7 +38,7 @@ for cat, names in {
         CATEGORY["minecraft:" + n] = cat
 
 COLORS = {"boss": (255, 40, 220), "creeper": (120, 255, 40), "hostile": (255, 40, 50),
-          "neutral": (255, 170, 20), "passive": (40, 200, 255)}
+          "neutral": (255, 170, 20), "passive": (40, 200, 255), "player": (255, 255, 255)}
 HP = {"high": (60, 255, 90), "mid": (255, 220, 40), "low": (255, 60, 40), "back": (12, 12, 18)}
 SEGMENTS = 10
 
@@ -48,7 +48,8 @@ SHELL = {"slime_outer", "sulfur_cube_outer", "charged_creeper", "wither_boss_arm
 LAYER = {"breeze_eyes", "creaking_eyes", "warden_bioluminescent_layer", "copper_golem_eyes", "villager_v2_masked",
          "zombie_villager_v2_masked"}
 # Mobs whose animations move them away from the bind pose: model-space box, by hand.
-POSED = {"geometry.phantom": ((-23, -3, -13), (22, 11, 14)), "geometry.blaze": ((-10, 0, -10), (10, 29, 10)),
+POSED = {"geometry.humanoid.custom": ((-8, 0, -4), (8, 32, 4)),
+         "geometry.phantom": ((-23, -3, -13), (22, 11, 14)), "geometry.blaze": ((-10, 0, -10), (10, 29, 10)),
          "geometry.enderman.v1.8": ((-4, 0, -4), (4, 45, 4)), "geometry.enderman": ((-4, 0, -4), (4, 45, 4)),
          "geometry.breeze": ((-8, 0, -8), (8, 29, 8)), "geometry.dragon": ((-72, 0, -72), (72, 64, 72)),
          "geometry.squid": ((-7, -17, -5), (7, 16, 9)), "geometry.squid.baby": ((-4, -7, -4), (4, 9, 6))}
@@ -141,7 +142,7 @@ def bounds(geo, name):
     return lo, hi
 
 
-def box_geometry(name, lo, hi):
+def box_geometry(name, lo, hi, root=False):
     pad = 1.0
     x0, y0, z0 = (v - pad for v in lo)
     x1, y1, z1 = (v + pad for v in hi)
@@ -163,9 +164,11 @@ def box_geometry(name, lo, hi):
     desc = lambda n: {"identifier": n, "texture_width": 16, "texture_height": 16, "visible_bounds_width": size,
                       "visible_bounds_height": math.ceil(h / 16) + 1,
                       "visible_bounds_offset": [0, round((y0 + y1) / 32, 3), 0]}
-    bone = lambda n, c: {"name": n, "pivot": [0, 0, 0], "cubes": c}
-    return [{"description": desc(name), "bones": [bone("esp_frame", frame), bone("esp_back", back)]},
-            {"description": desc(name + ".hp"), "bones": [bone(f"esp_hp_{i}", s) for i, s in enumerate(segs)]}]
+    # A bone named root picks up the player's swimming, crawling and sleeping animations.
+    base = [{"name": "root", "pivot": [0, 0, 0]}] if root else []
+    bone = lambda n, c: {"name": n, **({"parent": "root"} if root else {}), "pivot": [0, 0, 0], "cubes": c}
+    return [{"description": desc(name), "bones": base + [bone("esp_frame", frame), bone("esp_back", back)]},
+            {"description": desc(name + ".hp"), "bones": base + [bone(f"esp_hp_{i}", s) for i, s in enumerate(segs)]}]
 
 
 # ---------------------------------------------------------------- render controllers
@@ -246,7 +249,6 @@ class Builder:
         d["render_controllers"] = first + second if mode == "solid" else second + first
 
         if boxes:
-            short = d["identifier"].split(":")[1]
             shell = d["geometry"].get("armor") if cat == "hostile" and "outer" in mats else None  # slime
             volume = lambda g: math.prod(b - a for a, b in zip(*bounds(self.geo, g)))
             ages = {"": d["geometry"].get("default") or max(d["geometry"].values(), key=volume)}
@@ -254,17 +256,60 @@ class Builder:
                 ages[""] = shell
             if "baby" in d["geometry"]:
                 ages["_baby"] = d["geometry"]["baby"]
-            for age, g in ages.items():
-                name = "geometry.esp." + g.replace("geometry.", "")
-                self.boxes[name] = box_geometry(name, *bounds(self.geo, g))
-                d["geometry"]["esp_box" + age], d["geometry"]["esp_hp" + age] = name, name + ".hp"
-            d["materials"]["esp_box"] = "esp_box"
-            d["textures"]["esp_box"] = f"textures/esp/{cat}"
-            for k in HP:
-                d["textures"]["esp_hp_" + k] = f"textures/esp/hp_{k}"
-            kind = "aged" if len(ages) == 2 else "single"
-            d["render_controllers"] += [f"controller.render.esp.box.{kind}", f"controller.render.esp.hp.{kind}"]
+            self.add_box(d, cat, ages)
+            d["render_controllers"] += d.pop("esp_boxes")
         return doc
+
+    def player(self, doc, mode, boxes):
+        """Only other players change: hands, own body, inventory doll and map icons stay vanilla.
+        Invisible players and spectators stay hidden."""
+        doc = copy.deepcopy(doc)
+        d = doc["minecraft:client_entity"]["description"]
+        third = "controller.render.player.third_person"
+        rc, out = self.vanilla_rc[third], []
+        others = "!query.is_local_player && !query.is_in_ui"
+        for entry in d["render_controllers"]:
+            (name, cond), = entry.items()
+            if name != third:
+                out.append(entry)
+                continue
+            seen = f"{cond} && {others} && !query.is_invisible"
+            main = "controller.render.esp.main.player"
+            self.rc[main] = {**copy.deepcopy(rc), "ignore_lighting": True}
+            # The complement of `seen`, so exactly one of the two draws the body.
+            out += [{name: f"{cond} && !({others} && !query.is_invisible)"}]
+            if mode == "solid":
+                base = d["materials"]["default"]
+                self.materials[f"esp_{base}:{base}"] = {"depthFunc": "Always"}
+                d["materials"]["esp_default"] = "esp_" + base
+                self.rc["controller.render.esp.depth.player"] = {
+                    **with_materials(rc, lambda k: "esp_" + k), "ignore_lighting": True}
+                out += [{"controller.render.esp.depth.player": seen}, {main: seen}]
+            else:
+                red, green, blue = (round(v / 255, 3) for v in COLORS["player"])
+                d["materials"]["esp_chams"] = "esp_chams"
+                self.rc["controller.render.esp.chams.player"] = {
+                    **with_materials(rc, lambda k: "esp_chams"), "ignore_lighting": True,
+                    "overlay_color": {"r": red, "g": green, "b": blue, "a": 0.6}}
+                out += [{main: seen}, {"controller.render.esp.chams.player": seen}]
+            if boxes:
+                self.add_box(d, "player", {"": d["geometry"]["default"]}, seen)
+                out += d.pop("esp_boxes")
+        d["render_controllers"] = out
+        return doc
+
+    def add_box(self, d, cat, ages, cond=None):
+        for age, g in ages.items():
+            name = "geometry.esp." + g.replace("geometry.", "")
+            self.boxes[name] = box_geometry(name, *bounds(self.geo, g), root=cat == "player")
+            d["geometry"]["esp_box" + age], d["geometry"]["esp_hp" + age] = name, name + ".hp"
+        d["materials"]["esp_box"] = "esp_box"
+        d["textures"]["esp_box"] = f"textures/esp/{cat}"
+        for k in HP:
+            d["textures"]["esp_hp_" + k] = f"textures/esp/hp_{k}"
+        kind = "aged" if len(ages) == 2 else "single"
+        names = [f"controller.render.esp.box.{kind}", f"controller.render.esp.hp.{kind}"]
+        d["esp_boxes"] = names if cond is None else [{n: cond} for n in names]
 
     def overlay_controllers(self):
         ratio = "(query.max_health > 0.0 ? query.health / query.max_health : 1.0)"
@@ -298,6 +343,11 @@ class Builder:
                 save(f"entity/{name}", self.entity(doc, cat, "solid", True))
                 save(f"subpacks/clean/entity/{name}", self.entity(doc, cat, "solid", False))
                 save(f"subpacks/chams/entity/{name}", self.entity(doc, cat, "chams", True))
+        doc, name = load(self.rp + "/entity/player.entity.json"), "player.entity.json"
+        save(f"entity/{name}", self.player(doc, "solid", True))
+        save(f"subpacks/clean/entity/{name}", self.player(doc, "solid", False))
+        save(f"subpacks/chams/entity/{name}", self.player(doc, "chams", True))
+        save(f"subpacks/no_players/entity/{name}", doc)
         self.overlay_controllers()
         save("render_controllers/esp.render_controllers.json",
              {"format_version": "1.8.0", "render_controllers": dict(sorted(self.rc.items()))})
@@ -312,13 +362,14 @@ class Builder:
         painted = containers.build(self.rp, OUT)
         save("manifest.json", {
             "format_version": 2,
-            "header": {"name": "§l§cXRY §fMob ESP", "description": "§7See mobs, chests & shulkers through walls §8| §f1.26.70+",
+            "header": {"name": "§l§cXRY §fMob ESP", "description": "§7See mobs, players, chests & shulkers through walls §8| §f1.26.70+",
                        "uuid": UUIDS[0], "version": VERSION, "min_engine_version": ENGINE},
             "modules": [{"type": "resources", "uuid": UUIDS[1], "version": VERSION}],
             "subpacks": [
-                {"folder_name": "monsters", "name": "§cMonsters §7(box + health)", "memory_tier": 0},
-                {"folder_name": "all", "name": "§bAll mobs §7(box + health)", "memory_tier": 0},
-                {"folder_name": "clean", "name": "§fClean §7(monsters, no box)", "memory_tier": 0},
+                {"folder_name": "monsters", "name": "§cMonsters + players §7(box + health)", "memory_tier": 0},
+                {"folder_name": "all", "name": "§bAll mobs + players §7(box + health)", "memory_tier": 0},
+                {"folder_name": "clean", "name": "§fClean §7(monsters + players, no box)", "memory_tier": 0},
+                {"folder_name": "no_players", "name": "§eNo players §7(monsters only, fair PvP)", "memory_tier": 0},
                 {"folder_name": "chams", "name": "§dChams §7(solid colour, max compatibility)", "memory_tier": 0}]})
         save("subpacks/monsters/info.json", {"note": "Uses the main pack files unchanged."})
         icon = os.path.join(ROOT, "tools", "pack_icon.png")
@@ -331,7 +382,7 @@ class Builder:
                     info = zipfile.ZipInfo(os.path.relpath(f, OUT), (2026, 1, 1, 0, 0, 0))
                     info.compress_type = zipfile.ZIP_DEFLATED
                     z.writestr(info, open(f, "rb").read())
-        print(len(docs), "entity files,", len(self.rc), "controllers,", len(self.materials) + 2, "materials,",
+        print(len(docs) + 1, "entity files,", len(self.rc), "controllers,", len(self.materials) + 2, "materials,",
               len(self.boxes), "boxes,", painted, "container textures")
 
 
