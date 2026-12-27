@@ -8,7 +8,6 @@ import json, os
 from PIL import Image, ImageDraw, ImageFont
 
 FONT = "/usr/share/fonts/opentype/inter/Inter-{}.otf"
-PREFIX = "xry:"                  # titles starting with this feed the nearest-player panel
 PX = 8                          # texture pixels per model unit
 PLATE = (256, 40)               # px; 32 x 5 units
 BACK = (8, 10, 16, 165)
@@ -96,7 +95,7 @@ def geometry():
     w, h = PLATE
     name = lambda y: [{"name": "esp_plate", "parent": "esp_label", "pivot": [0, 0, 0],
                        "cubes": [quad(-w / PX / 2, y, w / PX, h / PX, (0, 0, w, h))]}]
-    return [geo("", PLATE, name(ROW_NAME)), geo(".low", PLATE, name(ROW_HP[0])),     # low: nothing with health below it
+    return [geo("", PLATE, name(ROW_NAME)),
             geo(".hp", ATLAS, row("h", ROW_HP, [HEART])), geo(".dist", ATLAS, row("d", ROW_DIST, [METRE, ARROW]))]
 
 
@@ -138,26 +137,6 @@ def controllers():
             "controller.render.esp.label.2_dist": base("esp_label_dist", "esp_glyphs", digits("d"))}
 
 
-def nearest():
-    """Panel beside the legend. The behaviour pack sends its text as a title; data_control keeps the last one."""
-    return {"type": "label", "text": "#text", "localize": False, "shadow": True, "color": [1, 1, 1], "layer": 3,
-            "size": ["default", "default"], "anchor_from": "top_left", "anchor_to": "top_left", "offset": [108, 6],
-            "controls": [
-                {"data_control": {"type": "panel", "size": [0, 0], "property_bag": {"#preserved_text": ""}, "bindings": [
-                    {"binding_name": "#hud_title_text_string"},
-                    {"binding_name": "#hud_title_text_string", "binding_name_override": "#preserved_text",
-                     "binding_condition": "visibility_changed"},
-                    {"binding_type": "view", "target_property_name": "#visible", "source_property_name":
-                     "(not (#hud_title_text_string = #preserved_text) and not "
-                     f"((#hud_title_text_string - '{PREFIX}') = #hud_title_text_string))"}]}},
-                {"plate": {"type": "image", "texture": "textures/ui/Black", "alpha": 0.6, "layer": -1,
-                           "size": ["100% + 12px", "100% + 8px"], "bindings": [
-                    {"binding_type": "view", "source_control_name": "data_control", "resolve_sibling_scope": True,
-                     "source_property_name": "(not (#preserved_text = ''))", "target_property_name": "#visible"}]}}],
-            "bindings": [{"binding_type": "view", "source_control_name": "data_control",
-                          "source_property_name": f"(#preserved_text - '{PREFIX}')", "target_property_name": "#text"}]}
-
-
 def legend(rows):
     """HUD panel at the top left, inside the vanilla stack so chat and coordinates move below it."""
     items = [{f"row_{i}": {
@@ -170,18 +149,11 @@ def legend(rows):
                       "anchor_from": "left_middle", "anchor_to": "left_middle", "layer": 2}}]}}
         for i, (text, color) in enumerate(rows)]
     return {"namespace": "hud",
-            "esp_legend": {"type": "panel", "size": ["100%", "100%cm + 4px"], "controls": [
+            "esp_legend": {"type": "panel", "size": ["100%", "100%c + 4px"], "controls": [
                 {"plate": {"type": "image", "texture": "textures/ui/Black", "alpha": 0.6, "size": ["100%c + 12px", "100%c + 8px"],
                            "offset": [2, 2], "anchor_from": "top_left", "anchor_to": "top_left", "controls": [
                     {"rows": {"type": "stack_panel", "orientation": "vertical", "size": ["100%cm", "100%c"], "layer": 1,
-                              "controls": items}}]}},
-                {"nearest@hud.esp_nearest": {}}]},
-            "esp_nearest": nearest(),
-            # Hide those titles from the middle of the screen; any other title shows normally.
-            "hud_title_text/title_frame": {"bindings": [
-                {"binding_name": "#hud_title_text_string"},
-                {"binding_type": "view", "source_property_name": f"((#hud_title_text_string - '{PREFIX}') = #hud_title_text_string)",
-                 "target_property_name": "#visible"}]},
+                              "controls": items}}]}}]},
             "root_panel/chat_stack": {"modifications": [{
                 "array_name": "controls", "operation": "insert_after", "control_name": "non_centered_gui_padding",
                 "value": [{"esp_legend@hud.esp_legend": {}}]}]}}

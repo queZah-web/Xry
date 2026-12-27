@@ -24,6 +24,15 @@ with tempfile.TemporaryDirectory() as t:
     label_bones = {x["name"] for g in load(t + "/models/entity/esp_boxes.geo.json")["minecraft:geometry"] for x in g["bones"]}
     for r in (r for n, r in rcs.items() if ".esp.label." in n or ".esp.box." in n):
         errors += [f"part_visibility {k}" for v in r["part_visibility"] for k in v if k != "*" and k not in label_bones]
+    for f in glob.glob(t + "/particles/*.json"):
+        d = load(f)["particle_effect"]["description"]
+        if d["identifier"] not in {load(v)["particle_effect"]["description"]["identifier"] for v in glob.glob(b.rp + "/particles/*.json")}:
+            errors.append(f"particle {d['identifier']} is not vanilla")
+        r = d["basic_render_parameters"]
+        if r["material"] not in {k.split(":")[0] for k in load(t + "/materials/particles.material")["materials"]}:
+            errors.append(f"particle material {r['material']}")
+        if not os.path.isfile(f"{t}/{r['texture']}.png"):
+            errors.append(f"particle texture {r['texture']}")
     manifest = load(t + "/manifest.json")
     for s in manifest["subpacks"]:
         if not os.path.isdir(f"{t}/subpacks/{s['folder_name']}"):
