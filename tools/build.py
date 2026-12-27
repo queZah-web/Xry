@@ -17,8 +17,9 @@ import containers, labels, tracers
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT, DIST = os.path.join(ROOT, "pack"), os.path.join(ROOT, "dist")
-VERSION, ENGINE = [2, 1, 0], [1, 26, 70]
-BP_UUIDS = ("9783bf19-cadc-4341-9f83-84d860550577", "1d9df3d2-6234-4b02-94ed-159e0115ea86")
+VERSION, ENGINE = [2, 2, 0], [1, 26, 70]
+BP_UUIDS = ("9783bf19-cadc-4341-9f83-84d860550577", "1d9df3d2-6234-4b02-94ed-159e0115ea86",
+            "81ef9b0f-bf73-4c92-85f4-8da7d177f313")
 UUIDS = "7c0f4b1e-5a0d-4d39-9f5e-2b8c61d7a401", "e3a9d6f2-18c7-4b62-8d14-90f5b7c3e602"
 
 CATEGORY = {}
@@ -35,7 +36,7 @@ for cat, names in {
     for n in names.split():
         CATEGORY["minecraft:" + n] = cat
 
-COLORS = {"player": (0, 229, 255), "hostile": (255, 40, 45), "passive": (60, 235, 70)}
+COLORS = {"player": (0, 229, 255), "hostile": (255, 40, 45), "passive": (60, 235, 70), "anchor": (255, 140, 0)}
 # Wireframe edge thickness by distance, so lines look equally thin near and far: bone, thickness, visible range.
 EDGES = (("esp_near", .35, 0, 18), ("esp_mid", .9, 18, 45), ("esp_far", 2.0, 45, 100000))
 
@@ -319,9 +320,13 @@ class Builder:
                               "esp_label_dist": "geometry.esp.label.dist"})
         d["materials"].update({"esp_box": "esp_box", "esp_label": "esp_label"})
         mob = d["identifier"].split(":")[1]
-        self.plates[mob] = None if cat == "player" else self.names[mob]
-        d["textures"].update({"esp_box": f"textures/esp/{cat}", "esp_plate": f"textures/esp/plate/{mob}",
-                              "esp_glyphs": "textures/esp/glyphs"})
+        labelled = labels.controllers()
+        if cat == "player":     # the game's own name tag stays
+            del labelled["controller.render.esp.label.0_plate"], d["geometry"]["esp_label"]
+        else:
+            self.plates[mob] = self.names[mob]
+            d["textures"]["esp_plate"] = f"textures/esp/plate/{mob}"
+        d["textures"].update({"esp_box": f"textures/esp/{cat}", "esp_glyphs": "textures/esp/glyphs"})
         scripts = d.setdefault("scripts", {})
         top = str(tops[0]) if len(tops) == 1 else f"(query.is_baby ? {tops[1]} : {tops[0]})"
         scale = scripts.get("scale", scripts.get("scaleY", "1.0"))
@@ -333,8 +338,32 @@ class Builder:
         else:
             d["animation_controllers"] = d.get("animation_controllers", []) + [
                 {"esp_label_controller": "controller.animation.esp.label"}]
-        names = ["controller.render.esp.box." + ("aged" if len(ages) == 2 else "single"), *sorted(labels.controllers())]
+        names = ["controller.render.esp.box." + ("aged" if len(ages) == 2 else "single"), *sorted(labelled)]
         return names if cond is None else [{n: cond} for n in names]
+
+    def anchor(self):
+        """Marker entity the behaviour pack puts on respawn anchors: tinted cube, wireframe, name and distance."""
+        self.boxes["geometry.esp.anchor"] = box_geometry("geometry.esp.anchor", (-8, 0, -8), (8, 16, 8))
+        face = {s: {"uv": [0, 0], "uv_size": [1, 1]} for s in ("north", "south", "east", "west", "up", "down")}
+        self.boxes["geometry.esp.anchor.fill"] = {
+            "description": {"identifier": "geometry.esp.anchor.fill", "texture_width": 16, "texture_height": 16,
+                            "visible_bounds_width": 3, "visible_bounds_height": 3, "visible_bounds_offset": [0, .5, 0]},
+            "bones": [{"name": "fill", "pivot": [0, 0, 0], "cubes": [{"origin": [-8, 0, -8], "size": [16, 16, 16], "inflate": .05, "uv": face}]}]}
+        self.plates["anchor"] = "Respawn Anchor"
+        self.rc["controller.render.esp.anchor.fill"] = {
+            "geometry": "Geometry.default", "materials": [{"*": "Material.esp_box"}], "textures": ["Texture.default"],
+            "ignore_lighting": True}
+        return {"format_version": "1.10.0", "minecraft:client_entity": {"description": {
+            "identifier": "xry:anchor",
+            "materials": {"default": "esp_box", "esp_box": "esp_box", "esp_label": "esp_label"},
+            "textures": {"default": "textures/esp/anchor_fill", "esp_box": "textures/esp/anchor",
+                         "esp_plate": "textures/esp/plate/anchor", "esp_glyphs": "textures/esp/glyphs"},
+            "geometry": {"default": "geometry.esp.anchor.fill", "esp_box": "geometry.esp.anchor",
+                         "esp_label": "geometry.esp.label.low", "esp_label_dist": "geometry.esp.label.dist"},
+            "animations": {"esp_label": "animation.esp.label"},
+            "scripts": {"pre_animation": labels.script("17.0", "1.0"), "animate": ["esp_label"]},
+            "render_controllers": ["controller.render.esp.anchor.fill", "controller.render.esp.box.single",
+                                   "controller.render.esp.label.0_plate", "controller.render.esp.label.2_dist"]}}}
 
     def overlay_controllers(self):
         for kind in ("single", "aged"):
@@ -370,6 +399,7 @@ class Builder:
         save(f"subpacks/clean/entity/{name}", self.player(doc, "solid", False))
         save(f"subpacks/chams/entity/{name}", self.player(doc, "chams", True))
         save(f"subpacks/no_players/entity/{name}", doc)
+        save("entity/xry_anchor.entity.json", self.anchor())
         self.overlay_controllers()
         save("render_controllers/esp.render_controllers.json",
              {"format_version": "1.8.0", "render_controllers": dict(sorted(self.rc.items()))})
@@ -388,11 +418,13 @@ class Builder:
             "controller.animation.esp.label": {"initial_state": "default", "states": {"default": {"animations": ["esp_label"]}}}}})
         labels.textures(OUT, self.plates)
         rows = {"Players": COLORS["player"], "Hostile Mobs": COLORS["hostile"], "Passive Mobs": COLORS["passive"],
-                "Chests": containers.YELLOW, "Ender Chests": containers.PURPLE}
+                "Chests": containers.YELLOW, "Ender Chests": containers.PURPLE,
+                "Anchors": COLORS["anchor"]}
         for path, hidden in (("", None), ("subpacks/monsters/", "Passive Mobs"), ("subpacks/no_players/", "Players")):
             save(path + "ui/hud_screen.json", labels.legend([r for r in rows.items() if r[0] != hidden]))
         for k, c in COLORS.items():
             png(f"textures/esp/{k}.png", 16, lambda x, y: (*c, 255))
+        png("textures/esp/anchor_fill.png", 16, lambda x, y: (*COLORS["anchor"], 80))
         painted = containers.build(self.rp, OUT)
         save("manifest.json", {
             "format_version": 2,
@@ -417,9 +449,10 @@ class Builder:
             shutil.copy(icon, behavior)
         with open(behavior + "/manifest.json", "w", encoding="utf-8") as f:
             json.dump({"format_version": 2,
-                       "header": {"name": "§l§cXRY §fNearest Player", "uuid": BP_UUIDS[0], "version": VERSION,
-                                  "description": "§7Feeds the nearest-player panel of XRY Mob ESP", "min_engine_version": ENGINE},
-                       "modules": [{"type": "script", "language": "javascript", "entry": "scripts/main.js",
+                       "header": {"name": "§l§cXRY §fServer Side", "uuid": BP_UUIDS[0], "version": VERSION,
+                                  "description": "§7Nearest-player panel and respawn anchors for XRY Mob ESP", "min_engine_version": ENGINE},
+                       "modules": [{"type": "data", "uuid": BP_UUIDS[2], "version": VERSION},
+                                   {"type": "script", "language": "javascript", "entry": "scripts/main.js",
                                     "uuid": BP_UUIDS[1], "version": VERSION}],
                        "dependencies": [{"module_name": "@minecraft/server", "version": "2.0.0"}]}, f, ensure_ascii=False, indent=1)
         archive(behavior, "XRY-Nearest-Player-BP.mcpack")

@@ -1,6 +1,7 @@
 // Sends each player the nearest other player in the same dimension.
 // The XRY resource pack catches titles starting with PREFIX and shows them in its HUD panel.
 import { world, system, EntityComponentTypes, GameMode } from "@minecraft/server";
+import "./anchors.js";
 
 const PREFIX = "xry:";          // must match PREFIX in tools/labels.py
 const EVERY = 10;               // ticks between updates

@@ -40,6 +40,8 @@ with tempfile.TemporaryDirectory() as t:
         if "esp_label" in d["geometry"] and "esp_label" not in started:
             errors.append(f"{name}: label animation never starts")
         script = "\n".join(x for x in d.get("scripts", {}).get("pre_animation", []) if "esp_" in x)
+        if "model_scale" in script:     # 1/16 for a normal mob: makes labels 16 times too big
+            errors.append(f"{name}: query.model_scale")
         if script.count("(") != script.count(")"):
             errors.append(f"{name}: unbalanced Molang")
         for r in d["render_controllers"]:

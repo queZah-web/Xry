@@ -1,8 +1,8 @@
-"""Floating info plates (name, health, distance) and the HUD colour legend. Needs Pillow and the Inter font.
+"""Floating labels (name, health, distance) and the HUD colour legend. Needs Pillow and the Inter font.
 
-A plate is three quads groups sharing one billboard bone, `esp_label`:
-the per-mob plate texture with the name on it, then health digits, then distance digits.
-Each digit slot has ten bones and part_visibility shows the right one.
+A label is up to three strips sharing one billboard bone, `esp_label`: the mob's name, health, distance.
+Every tile carries its own piece of dark background and no two tiles overlap, because the game does not
+promise to draw text after a separate background. Each digit slot has ten bones; part_visibility picks one.
 """
 import json, os
 from PIL import Image, ImageDraw, ImageFont
@@ -10,11 +10,15 @@ from PIL import Image, ImageDraw, ImageFont
 FONT = "/usr/share/fonts/opentype/inter/Inter-{}.otf"
 PREFIX = "xry:"                  # titles starting with this feed the nearest-player panel
 PX = 8                          # texture pixels per model unit
-PLATE = (256, 128)              # px; 32 x 16 units
-ROW_HP, ROW_DIST = 7.75, 3.0    # row centres, units above the plate's bottom edge
-CELL = (32, 48)                 # digit cell in the 512x128 glyph atlas
-HEART, ARROW, METRE = (330, 4, 56, 56), (394, 12, 40, 40), (442, 0, 44, 48)
-HP_DIGIT, DIST_DIGIT = (2.75, 4.6), (2.0, 3.35)
+PLATE = (256, 40)               # px; 32 x 5 units
+BACK = (8, 10, 16, 165)
+CELL = (32, 48)                 # digit tile in the glyph atlas; every tile is 48 px high
+ATLAS = (512, 64)
+HEART, METRE, ARROW = (320, 0, 52, 48), (372, 0, 40, 48), (412, 0, 40, 48)
+ROW_DIST, ROW_HP, ROW_NAME = (0.0, 4.0), (4.0, 4.6), 8.6        # bottom edge, height
+HP_DIGIT, DIST_DIGIT = (32 / 48 * ROW_HP[1], ROW_HP[1]), (32 / 48 * ROW_DIST[1], ROW_DIST[1])
+# Size: constant on screen up to NEAR blocks, then shrinking gently.
+SIZE, NEAR, FAR_SLOPE, SMALLEST = 0.065, 20.0, 0.035, 0.25
 
 
 def font(size, weight="SemiBold"):
@@ -22,33 +26,32 @@ def font(size, weight="SemiBold"):
 
 
 def plate(name):
-    im = Image.new("RGBA", PLATE, (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    if name is None:            # players keep the game's own name tag
-        d.rounded_rectangle((64, 42, 191, 125), 10, (8, 10, 16, 175))
-        return im
-    size = 32
-    while font(size).getlength(name) > 226:
+    im = Image.new("RGBA", PLATE, (*BACK[:3], 0))
+    size = 30
+    while font(size).getlength(name) > 236:
         size -= 1
-    w = max(116, font(size).getlength(name) + 26)
-    d.rounded_rectangle((128 - w / 2, 2, 127 + w / 2, 125), 10, (8, 10, 16, 175))
-    d.text((128, 24), name, (255, 255, 255, 255), font(size), anchor="mm")
-    return im
+    half = font(size).getlength(name) / 2 + 8
+    d = ImageDraw.Draw(im)
+    d.rectangle((round(128 - half), 0, round(127 + half), 39), BACK)
+    layer = Image.new("RGBA", PLATE, (255, 255, 255, 0))
+    ImageDraw.Draw(layer).text((128, 20), name, (255, 255, 255, 255), font(size), anchor="mm")
+    return Image.alpha_composite(im, layer)
 
 
 def glyphs():
     s = 4                       # supersample the shapes
-    im = Image.new("RGBA", (512, 128), (255, 255, 255, 0))
-    d = ImageDraw.Draw(im)
+    im, top = Image.new("RGBA", ATLAS, BACK), Image.new("RGBA", ATLAS, (255, 255, 255, 0))
+    d = ImageDraw.Draw(top)
     for n in range(10):
-        d.text((n * CELL[0] + CELL[0] / 2, CELL[1] / 2), str(n), (255, 255, 255, 255), font(44, "Bold"), anchor="mm")
+        d.text((n * CELL[0] + CELL[0] / 2, CELL[1] / 2), str(n), (255, 255, 255, 255), font(40, "Bold"), anchor="mm")
     x, y, w, h = METRE
-    d.text((x + w / 2, y + h / 2 + 1), "m", (255, 255, 255, 255), font(40), anchor="mm")
+    d.text((x + w / 2, y + h / 2 + 1), "m", (255, 255, 255, 255), font(34), anchor="mm")
 
-    def shape(box, draw):
-        big = Image.new("RGBA", (box[2] * s, box[3] * s), (0, 0, 0, 0))
-        draw(ImageDraw.Draw(big), box[2] * s, box[3] * s)
-        im.paste(big.resize(box[2:], Image.LANCZOS), box[:2])
+    def shape(tile, size, draw):
+        big = Image.new("RGBA", (size * s, size * s), (0, 0, 0, 0))
+        draw(ImageDraw.Draw(big), size * s, size * s)
+        x, y, w, h = tile
+        top.paste(big.resize((size, size), Image.LANCZOS), (x + (w - size) // 2 - 1, y + (h - size) // 2))
 
     def heart(q, w, h):
         red = (255, 45, 55, 255)
@@ -57,9 +60,9 @@ def glyphs():
             q.ellipse((cx - r, h * .1, cx + r, h * .1 + 2 * r), red)
         q.polygon([(w * .055, h * .47), (w * .945, h * .47), (w * .5, h * .95)], red)
         q.rectangle((w * .3, h * .3, w * .7, h * .5), red)
-    shape(HEART, heart)
-    shape(ARROW, lambda q, w, h: q.polygon([(w * .06, h * .2), (w * .94, h * .2), (w * .5, h * .88)], (60, 235, 90, 255)))
-    return im
+    shape(HEART, 38, heart)
+    shape(ARROW, 26, lambda q, w, h: q.polygon([(w * .06, h * .2), (w * .94, h * .2), (w * .5, h * .88)], (60, 235, 90, 255)))
+    return Image.alpha_composite(im, top)
 
 
 def quad(x, y, w, h, uv, z=0):
@@ -68,21 +71,20 @@ def quad(x, y, w, h, uv, z=0):
     return {"origin": [round(x, 3), round(y, 3), z], "size": [round(w, 3), round(h, 3), 0], "uv": {"north": f, "south": f}}
 
 
-def row(name, centre, digit, extras):
-    """Three digit slots followed by icons: extras = [(gap, width, height, uv)]."""
-    (w, h), bones = digit, []
-    total = 3 * w + sum(e[0] + e[1] for e in extras)
-    x = -total / 2
+def row(name, place, icons):
+    """Three digit slots followed by icon tiles, edge to edge."""
+    y, h = place
+    unit = h / CELL[1]
+    x, bones, cubes = -(3 * CELL[0] + sum(i[2] for i in icons)) * unit / 2, [], []
     for slot in range(3):
         for n in range(10):
             bones.append({"name": f"esp_{name}{slot}_{n}", "parent": f"esp_row_{name}", "pivot": [0, 0, 0],
-                          "cubes": [quad(x, centre - h / 2, w, h, (n * CELL[0], 0, *CELL))]})
-        x += w
-    icons = []
-    for gap, ew, eh, uv in extras:
-        icons.append(quad(x + gap, centre - eh / 2, ew, eh, uv))
-        x += gap + ew
-    return [{"name": f"esp_row_{name}", "parent": "esp_label", "pivot": [0, 0, 0], "cubes": icons}] + bones
+                          "cubes": [quad(x, y, CELL[0] * unit, h, (n * CELL[0], 0, *CELL))]})
+        x += CELL[0] * unit
+    for i in icons:
+        cubes.append(quad(x, y, i[2] * unit, h, i))
+        x += i[2] * unit
+    return [{"name": f"esp_row_{name}", "parent": "esp_label", "pivot": [0, 0, 0], "cubes": cubes}] + bones
 
 
 def geometry():
@@ -92,10 +94,10 @@ def geometry():
                                 "visible_bounds_offset": [0, 4, 0]},
                 "bones": [{"name": "esp_label", "pivot": [0, 0, 0]}] + bones}
     w, h = PLATE
-    return [geo("", PLATE, [{"name": "esp_plate", "parent": "esp_label", "pivot": [0, 0, 0],
-                             "cubes": [quad(-w / PX / 2, 0, w / PX, h / PX, (0, 0, w, h))]}]),
-            geo(".hp", (512, 128), row("h", ROW_HP, HP_DIGIT, [(.7, 4.4, 4.4, HEART)])),
-            geo(".dist", (512, 128), row("d", ROW_DIST, DIST_DIGIT, [(.15, 3.05, 3.35, METRE), (.5, 2.3, 2.3, ARROW)]))]
+    name = lambda y: [{"name": "esp_plate", "parent": "esp_label", "pivot": [0, 0, 0],
+                       "cubes": [quad(-w / PX / 2, y, w / PX, h / PX, (0, 0, w, h))]}]
+    return [geo("", PLATE, name(ROW_NAME)), geo(".low", PLATE, name(ROW_HP[0])),     # low: nothing with health below it
+            geo(".hp", ATLAS, row("h", ROW_HP, [HEART])), geo(".dist", ATLAS, row("d", ROW_DIST, [METRE, ARROW]))]
 
 
 def animations():
@@ -119,9 +121,9 @@ def script(top, scale):
             "variable.esp_d = math.min(math.floor(variable.esp_far), 999.0);",
             "variable.esp_h = math.clamp(math.ceil(query.health), 0.0, 999.0);",
             *digits("esp_d"), *digits("esp_h"),
-            # Same size on screen up to 24 blocks, then shrinking gently so far crowds stay readable.
-            "variable.esp_s = (variable.esp_far < 24.0 ? math.max(0.45, variable.esp_far * 0.095) : "
-            f"2.28 + (variable.esp_far - 24.0) * 0.04) / math.max(0.05, ({scale}) * query.model_scale);",
+            # Do not use query.model_scale here: it is 1/16 for a normal mob, not 1.
+            f"variable.esp_s = (variable.esp_far < {NEAR} ? math.max({SMALLEST}, variable.esp_far * {SIZE}) : "
+            f"{round(NEAR * SIZE, 3)} + (variable.esp_far - {NEAR}) * {FAR_SLOPE}) / ({scale});",
             f"variable.esp_y = {top} + 2.0 * variable.esp_s;"]
 
 

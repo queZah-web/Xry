@@ -42,7 +42,7 @@ def script(scale):
         "variable.esp_th = math.sqrt(variable.esp_tx * variable.esp_tx + variable.esp_tz * variable.esp_tz);",
         "variable.esp_tyaw = math.atan2(-variable.esp_tx, variable.esp_tz);",
         "variable.esp_tpitch = math.atan2(-variable.esp_ty, variable.esp_th);",
-        f"variable.esp_tk = 1.0 / math.max(0.05, ({scale}) * query.model_scale);",
+        f"variable.esp_tk = 1.0 / ({scale});",
         "variable.esp_tlen = math.sqrt(variable.esp_th * variable.esp_th + variable.esp_ty * variable.esp_ty) * variable.esp_tk;"]
 
 

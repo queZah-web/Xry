@@ -5,7 +5,7 @@
 الملفات الجاهزة:
 
 - [`dist/XRY-Mob-ESP.mcpack`](dist/XRY-Mob-ESP.mcpack): ريسورس باك، وفيه كل الكشف والخيوط.
-- [`dist/XRY-Nearest-Player-BP.mcpack`](dist/XRY-Nearest-Player-BP.mcpack): بيهيفيور باك، يغذي لوحة أقرب لاعب فقط.
+- [`dist/XRY-Nearest-Player-BP.mcpack`](dist/XRY-Nearest-Player-BP.mcpack): بيهيفيور باك، للوحة أقرب لاعب وكشف الـ Respawn Anchor.
 
 ![محاكاة](preview.png)
 
@@ -14,6 +14,7 @@
 - صندوق Wireframe نحيف: سماوي = لاعب، أحمر = وحش، أخضر = حيوان أو مسالم.
 - لوحة فوق كل كائن: الاسم، الدم، والمسافة. فوق اللاعب الدم والمسافة فقط، واسمه يبقى اسم اللعبة.
 - الصناديق أصفر (عادي ومفخخ ونحاسي)، والإندر جست بنفسجي، والشلكر بوكس بلونه.
+- الـ Respawn Anchor برتقالي مع اسمه ومسافته (يحتاج البيهيفيور باك).
 - خيوط (Tracers) من نص الشاشة إلى كل لاعب، حتى من خلفك.
 - لوحة أقرب لاعب بجانب قائمة الألوان: الاسم، الدم، الاتجاه والمسافة، وفرق الارتفاع.
 - قائمة الألوان أعلى يسار الشاشة، وتنزل الدردشة والإحداثيات تحتها.
@@ -36,13 +37,13 @@
 2. في `worlds/<اسم العالم>/world_resource_packs.json`:
 
 ```json
-[{ "pack_id": "7c0f4b1e-5a0d-4d39-9f5e-2b8c61d7a401", "version": [2, 1, 0], "subpack": "all" }]
+[{ "pack_id": "7c0f4b1e-5a0d-4d39-9f5e-2b8c61d7a401", "version": [2, 2, 0], "subpack": "all" }]
 ```
 
-3. للوحة أقرب لاعب: فكّ `XRY-Nearest-Player-BP.mcpack` داخل `behavior_packs/XRY-Nearest-Player-BP/`، وفي `worlds/<اسم العالم>/world_behavior_packs.json`:
+3. للوحة أقرب لاعب والـ Respawn Anchor: فكّ `XRY-Nearest-Player-BP.mcpack` داخل `behavior_packs/XRY-Nearest-Player-BP/`، وفي `worlds/<اسم العالم>/world_behavior_packs.json`:
 
 ```json
-[{ "pack_id": "9783bf19-cadc-4341-9f83-84d860550577", "version": [2, 1, 0] }]
+[{ "pack_id": "9783bf19-cadc-4341-9f83-84d860550577", "version": [2, 2, 0] }]
 ```
 
 4. في `server.properties` ضع `texturepack-required=true` حتى ينزل لكل اللاعبين، ثم أعد تشغيل السيرفر.
@@ -60,7 +61,9 @@
 
 - الخيوط تظهر فقط للاعبين الذين يرسلهم السيرفر لجهازك. اللوحة تحسب على السيرفر، فتعرض أقرب لاعب في نفس البعد مهما كانت المسافة.
 - اللوحة تُرسل عبر Title: أي Title من باك آخر قد يختفي مبكراً. ولإخفاء لاعب من اللوحة: `/tag <الاسم> add xry_hide`.
-- مع `no_players` لا تركّب البيهيفيور باك، وإلا تبقى اللوحة تكشف أقرب لاعب.
+- مع `no_players` تبقى اللوحة تكشف أقرب لاعب ما دام البيهيفيور باك مركّباً. لإيقافها احذف `system.runInterval` من `scripts/main.js` وأبقِ سطر `import "./anchors.js"`.
+- الـ Respawn Anchor: السكربت يبحث حول كل لاعب 48 بلوك تقريباً أفقياً و32 عمودياً، ويضع كائناً مخفياً `xry:anchor` على كل واحد (200 كحد أقصى).
+- حجم الكتابات من `SIZE` في `tools/labels.py`.
 - إذا بدأت الخيوط تحت المؤشر أو فوقه عدّل `ROOT` في `tools/tracers.py`.
 
 ## البناء
