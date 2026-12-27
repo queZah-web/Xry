@@ -13,9 +13,9 @@ MATERIALS = {
     # Back faces would otherwise be drawn over the front ones.
     "shulker_box:entity_alphatest": {"-states": ["DisableCulling"], "depthFunc": "Always"},
 }
-GOLD, RED, PURPLE, ORANGE = (255, 205, 40), (255, 50, 60), (200, 70, 255), (255, 125, 45)
-CHESTS = {"normal": GOLD, "double_normal": GOLD, "trapped": RED, "trapped_double": RED, "ender": PURPLE,
-          **{f"copper_{s}{d}": ORANGE for s in ("default", "exposed", "weathered", "oxidized") for d in ("", "_double")}}
+YELLOW, PURPLE = (255, 214, 30), (200, 70, 255)
+CHESTS = {"normal": YELLOW, "double_normal": YELLOW, "trapped": YELLOW, "trapped_double": YELLOW, "ender": PURPLE,
+          **{f"copper_{s}{d}": YELLOW for s in ("default", "exposed", "weathered", "oxidized") for d in ("", "_double")}}
 SHULKERS = ("black blue brown cyan gray green light_blue lime magenta orange pink purple red silver undyed "
             "white yellow").split()
 

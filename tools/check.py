@@ -16,6 +16,14 @@ with tempfile.TemporaryDirectory() as t:
         if ":" in k and k.split(":")[1] not in vanilla_mats | {"entity_alphablend", "entity", "entity_alphatest"}:
             errors.append(f"material parent {k}")
     known = vanilla_mats | {k.split(":")[0] for k in mats}
+    anims = {}
+    for r in (t, b.rp):
+        for f in glob.glob(r + "/animation*/**/*.json", recursive=True):
+            d = load(f)
+            anims.update({**d.get("animations", {}), **d.get("animation_controllers", {})})
+    label_bones = {x["name"] for g in load(t + "/models/entity/esp_boxes.geo.json")["minecraft:geometry"] for x in g["bones"]}
+    for r in (r for n, r in rcs.items() if ".esp.label." in n or ".esp.box." in n):
+        errors += [f"part_visibility {k}" for v in r["part_visibility"] for k in v if k != "*" and k not in label_bones]
     manifest = load(t + "/manifest.json")
     for s in manifest["subpacks"]:
         if not os.path.isdir(f"{t}/subpacks/{s['folder_name']}"):
@@ -27,6 +35,13 @@ with tempfile.TemporaryDirectory() as t:
         errors += [f"{name}: geometry {g}" for g in d["geometry"].values() if g not in geo]
         errors += [f"{name}: texture {x}" for x in d["textures"].values()
                    if not any(glob.glob(f"{r}/{x}.*") for r in (t, b.rp))]
+        errors += [f"{name}: animation {a}" for k, a in d.get("animations", {}).items() if k.startswith("esp") and a not in anims]
+        started = json.dumps([d.get("scripts", {}).get("animate"), d.get("animation_controllers")])
+        if "esp_label" in d["geometry"] and "esp_label" not in started:
+            errors.append(f"{name}: label animation never starts")
+        script = "\n".join(x for x in d.get("scripts", {}).get("pre_animation", []) if "esp_" in x)
+        if script.count("(") != script.count(")"):
+            errors.append(f"{name}: unbalanced Molang")
         for r in d["render_controllers"]:
             r = r if isinstance(r, str) else next(iter(r))
             rc = rcs.get(r) or b.vanilla_rc.get(r)

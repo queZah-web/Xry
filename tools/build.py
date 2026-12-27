@@ -9,26 +9,23 @@ How it sees through walls. Each mob is drawn in two passes:
      the mob's own depth over the wall's.
   2. the normal vanilla pass, which now wins the depth test, so the mob has
      correct texturing and self-occlusion instead of looking inside-out.
-A 3D box and segmented health pillars are then drawn on top.
+A thin 3D box and an info plate (labels.py) are then drawn on top.
 """
 import copy, glob, json, math, os, re, shutil, struct, sys, zipfile, zlib
 
-import containers
+import containers, labels
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT, DIST = os.path.join(ROOT, "pack"), os.path.join(ROOT, "dist")
-VERSION, ENGINE = [1, 2, 0], [1, 26, 70]
+VERSION, ENGINE = [2, 0, 0], [1, 26, 70]
 UUIDS = "7c0f4b1e-5a0d-4d39-9f5e-2b8c61d7a401", "e3a9d6f2-18c7-4b62-8d14-90f5b7c3e602"
 
 CATEGORY = {}
 for cat, names in {
-    "boss": "warden wither ender_dragon elder_guardian ravager evocation_illager",
-    "creeper": "creeper",
-    "hostile": "blaze bogged breeze cave_spider creaking drowned endermite ghast guardian hoglin husk "
+    "hostile": "warden wither ender_dragon elder_guardian ravager evocation_illager creeper blaze bogged breeze cave_spider creaking drowned endermite ghast guardian hoglin husk "
                "magma_cube parched phantom piglin_brute pillager shulker silverfish skeleton slime spider stray "
-               "vex vindicator witch wither_skeleton zoglin zombie zombie_nautilus zombie_villager zombie_villager_v2 camel_husk",
-    "neutral": "enderman piglin zombie_pigman",
-    # only shown by the "all" subpack
+               "vex vindicator witch wither_skeleton zoglin zombie zombie_nautilus zombie_villager zombie_villager_v2 "
+               "camel_husk enderman piglin zombie_pigman",
     "passive": "allay armadillo axolotl bat bee camel cat chicken cod copper_golem cow dolphin donkey fox frog "
                "glow_squid goat happy_ghast horse iron_golem llama mooshroom mule nautilus ocelot panda parrot pig "
                "polar_bear pufferfish rabbit salmon sheep skeleton_horse sniffer snow_golem squid strider sulfur_cube "
@@ -37,10 +34,9 @@ for cat, names in {
     for n in names.split():
         CATEGORY["minecraft:" + n] = cat
 
-COLORS = {"boss": (255, 40, 220), "creeper": (120, 255, 40), "hostile": (255, 40, 50),
-          "neutral": (255, 170, 20), "passive": (40, 200, 255), "player": (255, 255, 255)}
-HP = {"high": (60, 255, 90), "mid": (255, 220, 40), "low": (255, 60, 40), "back": (12, 12, 18)}
-SEGMENTS = 10
+COLORS = {"player": (0, 229, 255), "hostile": (255, 40, 45), "passive": (60, 235, 70)}
+# Wireframe edge thickness by distance, so lines look equally thin near and far: bone, thickness, visible range.
+EDGES = (("esp_near", .35, 0, 18), ("esp_mid", .9, 18, 45), ("esp_far", 2.0, 45, 100000))
 
 # Translucent shells around a mob: drawn once, ignoring walls (no double blending).
 SHELL = {"slime_outer", "sulfur_cube_outer", "charged_creeper", "wither_boss_armor", "guardian_ghost", "breeze_wind"}
@@ -147,28 +143,20 @@ def box_geometry(name, lo, hi, root=False):
     x0, y0, z0 = (v - pad for v in lo)
     x1, y1, z1 = (v + pad for v in hi)
     w, h, d = x1 - x0, y1 - y0, z1 - z0
-    t = min(3.0, max(0.5, 0.03 * max(w, h, d)))
     face = {s: {"uv": [0, 0], "uv_size": [1, 1]} for s in ("north", "south", "east", "west", "up", "down")}
     cube = lambda o, s: {"origin": [round(v, 3) for v in o], "size": [round(v, 3) for v in s], "uv": face}
-    frame, back, segs = [], [], [[] for _ in range(SEGMENTS)]
-    for y in (y0, y1 - t):
-        frame += [cube((x0, y, z), (w, t, t)) for z in (z0, z1 - t)]
-        frame += [cube((x, y, z0 + t), (t, t, d - 2 * t)) for x in (x0, x1 - t)]
-    col, step = h - 2 * t, (h - 2 * t) / SEGMENTS
-    for x in (x0, x1 - t):
-        for z in (z0, z1 - t):
-            back.append(cube((x + t * .3, y0 + t, z + t * .3), (t * .4, col, t * .4)))
-            for i in range(SEGMENTS):
-                segs[i].append(cube((x, y0 + t + i * step + step * .1, z), (t, step * .8, t)))
-    size = math.ceil(max(w, d) / 16) + 1
-    desc = lambda n: {"identifier": n, "texture_width": 16, "texture_height": 16, "visible_bounds_width": size,
-                      "visible_bounds_height": math.ceil(h / 16) + 1,
-                      "visible_bounds_offset": [0, round((y0 + y1) / 32, 3), 0]}
     # A bone named root picks up the player's swimming, crawling and sleeping animations.
-    base = [{"name": "root", "pivot": [0, 0, 0]}] if root else []
-    bone = lambda n, c: {"name": n, **({"parent": "root"} if root else {}), "pivot": [0, 0, 0], "cubes": c}
-    return [{"description": desc(name), "bones": base + [bone("esp_frame", frame), bone("esp_back", back)]},
-            {"description": desc(name + ".hp"), "bones": base + [bone(f"esp_hp_{i}", s) for i, s in enumerate(segs)]}]
+    bones = [{"name": "root", "pivot": [0, 0, 0]}] if root else []
+    for bone, t, *_ in EDGES:
+        xs, ys, zs = ((a - t / 2, b - t / 2) for a, b in ((x0, x1), (y0, y1), (z0, z1)))
+        cubes = [cube((xs[0], y, z), (w + t, t, t)) for y in ys for z in zs]
+        cubes += [cube((x, y, zs[0] + t), (t, t, d - t)) for x in xs for y in ys]
+        cubes += [cube((x, ys[0] + t, z), (t, h - t, t)) for x in xs for z in zs]
+        bones.append({"name": bone, **({"parent": "root"} if root else {}), "pivot": [0, 0, 0], "cubes": cubes})
+    size = math.ceil(max(w, d) / 16) + 1
+    return {"description": {"identifier": name, "texture_width": 16, "texture_height": 16, "visible_bounds_width": size,
+                            "visible_bounds_height": math.ceil(h / 16) + 1,
+                            "visible_bounds_offset": [0, round((y0 + y1) / 32, 3), 0]}, "bones": bones}
 
 
 # ---------------------------------------------------------------- render controllers
@@ -200,6 +188,10 @@ class Builder:
         self.rp = os.path.join(samples, "resource_pack")
         self.geo = load_geometry(self.rp)
         self.vanilla_rc, self.rc, self.materials, self.boxes = {}, {}, {}, {}
+        self.plates, self.names = {}, {}
+        for line in open(self.rp + "/texts/en_US.lang", encoding="utf-8-sig"):
+            if m := re.match(r"entity\.(\w+)\.name=([^\t\n]+)", line):
+                self.names[m[1]] = m[2].strip()
         for f in glob.glob(self.rp + "/render_controllers/**/*.json", recursive=True):
             self.vanilla_rc.update(load(f)["render_controllers"])
         # Referenced by iron_golem.entity.json but absent from the samples; the plain default controller.
@@ -249,15 +241,14 @@ class Builder:
         d["render_controllers"] = first + second if mode == "solid" else second + first
 
         if boxes:
-            shell = d["geometry"].get("armor") if cat == "hostile" and "outer" in mats else None  # slime
+            shell = d["geometry"].get("armor") if "outer" in mats else None  # slime
             volume = lambda g: math.prod(b - a for a, b in zip(*bounds(self.geo, g)))
             ages = {"": d["geometry"].get("default") or max(d["geometry"].values(), key=volume)}
             if shell:
                 ages[""] = shell
             if "baby" in d["geometry"]:
                 ages["_baby"] = d["geometry"]["baby"]
-            self.add_box(d, cat, ages)
-            d["render_controllers"] += d.pop("esp_boxes")
+            d["render_controllers"] += self.add_box(doc, cat, ages)
         return doc
 
     def player(self, doc, mode, boxes):
@@ -293,36 +284,50 @@ class Builder:
                     "overlay_color": {"r": red, "g": green, "b": blue, "a": 0.6}}
                 out += [{main: seen}, {"controller.render.esp.chams.player": seen}]
             if boxes:
-                self.add_box(d, "player", {"": d["geometry"]["default"]}, seen)
-                out += d.pop("esp_boxes")
+                out += self.add_box(doc, "player", {"": d["geometry"]["default"]}, seen)
         d["render_controllers"] = out
         return doc
 
-    def add_box(self, d, cat, ages, cond=None):
+    def add_box(self, doc, cat, ages, cond=None):
+        """Wireframe box and info plate."""
+        d = doc["minecraft:client_entity"]["description"]
+        tops = []
         for age, g in ages.items():
             name = "geometry.esp." + g.replace("geometry.", "")
-            self.boxes[name] = box_geometry(name, *bounds(self.geo, g), root=cat == "player")
-            d["geometry"]["esp_box" + age], d["geometry"]["esp_hp" + age] = name, name + ".hp"
-        d["materials"]["esp_box"] = "esp_box"
-        d["textures"]["esp_box"] = f"textures/esp/{cat}"
-        for k in HP:
-            d["textures"]["esp_hp_" + k] = f"textures/esp/hp_{k}"
-        kind = "aged" if len(ages) == 2 else "single"
-        names = [f"controller.render.esp.box.{kind}", f"controller.render.esp.hp.{kind}"]
-        d["esp_boxes"] = names if cond is None else [{n: cond} for n in names]
+            lo, hi = bounds(self.geo, g)
+            self.boxes[name] = box_geometry(name, lo, hi, root=cat == "player")
+            tops.append(round(hi[1] + 1 + (11 if cat == "player" else 0), 2))  # players: clear the name tag
+            d["geometry"]["esp_box" + age] = name
+        d["geometry"].update({"esp_label": "geometry.esp.label", "esp_label_hp": "geometry.esp.label.hp",
+                              "esp_label_dist": "geometry.esp.label.dist"})
+        d["materials"].update({"esp_box": "esp_box", "esp_label": "esp_label"})
+        mob = d["identifier"].split(":")[1]
+        self.plates[mob] = None if cat == "player" else self.names[mob]
+        d["textures"].update({"esp_box": f"textures/esp/{cat}", "esp_plate": f"textures/esp/plate/{mob}",
+                              "esp_glyphs": "textures/esp/glyphs"})
+        scripts = d.setdefault("scripts", {})
+        top = str(tops[0]) if len(tops) == 1 else f"(query.is_baby ? {tops[1]} : {tops[0]})"
+        scale = scripts.get("scale", scripts.get("scaleY", "1.0"))
+        scripts["pre_animation"] = scripts.get("pre_animation", []) + labels.script(top, scale)
+        # Before format 1.10 there is no scripts.animate; animations start through a controller.
+        d.setdefault("animations", {})["esp_label"] = "animation.esp.label"
+        if [int(v) for v in doc["format_version"].split(".")] >= [1, 10, 0]:
+            scripts["animate"] = scripts.get("animate", []) + ["esp_label"]
+        else:
+            d["animation_controllers"] = d.get("animation_controllers", []) + [
+                {"esp_label_controller": "controller.animation.esp.label"}]
+        names = ["controller.render.esp.box." + ("aged" if len(ages) == 2 else "single"), *sorted(labels.controllers())]
+        return names if cond is None else [{n: cond} for n in names]
 
     def overlay_controllers(self):
-        ratio = "(query.max_health > 0.0 ? query.health / query.max_health : 1.0)"
         for kind in ("single", "aged"):
-            pick = lambda g: f"query.is_baby ? Geometry.{g}_baby : Geometry.{g}" if kind == "aged" else f"Geometry.{g}"
             self.rc[f"controller.render.esp.box.{kind}"] = {
-                "geometry": pick("esp_box"), "materials": [{"*": "Material.esp_box"}],
-                "textures": ["Texture.esp_box"], "part_visibility": [{"*": "query.is_alive"}], "ignore_lighting": True}
-            self.rc[f"controller.render.esp.hp.{kind}"] = {
-                "geometry": pick("esp_hp"), "materials": [{"*": "Material.esp_box"}],
-                "textures": [f"{ratio} > 0.6 ? Texture.esp_hp_high : ({ratio} > 0.3 ? Texture.esp_hp_mid : Texture.esp_hp_low)"],
-                "part_visibility": [{f"esp_hp_{i}": f"query.is_alive && {ratio} > {i / SEGMENTS}"} for i in range(SEGMENTS)],
+                "geometry": "query.is_baby ? Geometry.esp_box_baby : Geometry.esp_box" if kind == "aged" else "Geometry.esp_box",
+                "materials": [{"*": "Material.esp_box"}], "textures": ["Texture.esp_box"],
+                "part_visibility": [{bone: f"query.is_alive && !query.is_in_ui && variable.esp_far >= {a}.0 && variable.esp_far < {b}.0"}
+                                    for bone, _, a, b in EDGES],
                 "ignore_lighting": True}
+        self.rc.update(labels.controllers())
 
     def run(self):
         shutil.rmtree(OUT, ignore_errors=True)
@@ -337,12 +342,11 @@ class Builder:
             sys.exit(f"not in vanilla: {missing}")
         for name, doc in docs.items():
             cat = CATEGORY[doc["minecraft:client_entity"]["description"]["identifier"]]
+            save(f"entity/{name}", self.entity(doc, cat, "solid", True))
+            save(f"subpacks/clean/entity/{name}", self.entity(doc, cat, "solid", False))
+            save(f"subpacks/chams/entity/{name}", self.entity(doc, cat, "chams", True))
             if cat == "passive":
-                save(f"subpacks/all/entity/{name}", self.entity(doc, cat, "solid", True))
-            else:
-                save(f"entity/{name}", self.entity(doc, cat, "solid", True))
-                save(f"subpacks/clean/entity/{name}", self.entity(doc, cat, "solid", False))
-                save(f"subpacks/chams/entity/{name}", self.entity(doc, cat, "chams", True))
+                save(f"subpacks/monsters/entity/{name}", doc)
         doc, name = load(self.rp + "/entity/player.entity.json"), "player.entity.json"
         save(f"entity/{name}", self.player(doc, "solid", True))
         save(f"subpacks/clean/entity/{name}", self.player(doc, "solid", False))
@@ -352,12 +356,22 @@ class Builder:
         save("render_controllers/esp.render_controllers.json",
              {"format_version": "1.8.0", "render_controllers": dict(sorted(self.rc.items()))})
         save("models/entity/esp_boxes.geo.json",
-             {"format_version": "1.16.0", "minecraft:geometry": [g for k in sorted(self.boxes) for g in self.boxes[k]]})
+             {"format_version": "1.16.0", "minecraft:geometry": [self.boxes[k] for k in sorted(self.boxes)] + labels.geometry()})
         save("materials/entity.material", {"materials": {
             "version": "1.0.0", **containers.MATERIALS, **dict(sorted(self.materials.items())),
             "esp_box:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always"},
+            "esp_label:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always",
+                                            "+samplerStates": [{"samplerIndex": 0, "textureFilter": "Bilinear"}]},
             "esp_chams:entity_alphablend": {"+states": ["DisableDepthTest", "DisableDepthWrite"], "depthFunc": "Always"}}})
-        for k, c in {**COLORS, **{"hp_" + k: c for k, c in HP.items()}}.items():
+        save("animations/esp.animation.json", labels.animations())
+        save("animation_controllers/esp.animation_controllers.json", {"format_version": "1.10.0", "animation_controllers": {
+            "controller.animation.esp.label": {"initial_state": "default", "states": {"default": {"animations": ["esp_label"]}}}}})
+        labels.textures(OUT, self.plates)
+        rows = {"Players": COLORS["player"], "Hostile Mobs": COLORS["hostile"], "Passive Mobs": COLORS["passive"],
+                "Chests": containers.YELLOW, "Ender Chests": containers.PURPLE}
+        for path, hidden in (("", None), ("subpacks/monsters/", "Passive Mobs"), ("subpacks/no_players/", "Players")):
+            save(path + "ui/hud_screen.json", labels.legend([r for r in rows.items() if r[0] != hidden]))
+        for k, c in COLORS.items():
             png(f"textures/esp/{k}.png", 16, lambda x, y: (*c, 255))
         painted = containers.build(self.rp, OUT)
         save("manifest.json", {
@@ -365,13 +379,13 @@ class Builder:
             "header": {"name": "§l§cXRY §fMob ESP", "description": "§7See mobs, players, chests & shulkers through walls §8| §f1.26.70+",
                        "uuid": UUIDS[0], "version": VERSION, "min_engine_version": ENGINE},
             "modules": [{"type": "resources", "uuid": UUIDS[1], "version": VERSION}],
-            "subpacks": [
-                {"folder_name": "monsters", "name": "§cMonsters + players §7(box + health)", "memory_tier": 0},
-                {"folder_name": "all", "name": "§bAll mobs + players §7(box + health)", "memory_tier": 0},
-                {"folder_name": "clean", "name": "§fClean §7(monsters + players, no box)", "memory_tier": 0},
-                {"folder_name": "no_players", "name": "§eNo players §7(monsters only, fair PvP)", "memory_tier": 0},
-                {"folder_name": "chams", "name": "§dChams §7(solid colour, max compatibility)", "memory_tier": 0}]})
-        save("subpacks/monsters/info.json", {"note": "Uses the main pack files unchanged."})
+            "subpacks": [{"folder_name": f, "name": n, "memory_tier": 0} for f, n in (
+                ("all", "§bEverything §7(players, monsters, animals)"),
+                ("monsters", "§cPlayers + monsters §7(no animals)"),
+                ("no_players", "§eNo players §7(fair PvP)"),
+                ("clean", "§fClean §7(no boxes or plates)"),
+                ("chams", "§dChams §7(solid colour, max compatibility)"))]})
+        save("subpacks/all/info.json", {"note": "Uses the main pack files unchanged."})
         icon = os.path.join(ROOT, "tools", "pack_icon.png")
         if os.path.exists(icon):
             shutil.copy(icon, os.path.join(OUT, "pack_icon.png"))
@@ -382,7 +396,7 @@ class Builder:
                     info = zipfile.ZipInfo(os.path.relpath(f, OUT), (2026, 1, 1, 0, 0, 0))
                     info.compress_type = zipfile.ZIP_DEFLATED
                     z.writestr(info, open(f, "rb").read())
-        print(len(docs) + 1, "entity files,", len(self.rc), "controllers,", len(self.materials) + 2, "materials,",
+        print(len(docs) + 1, "entity files,", len(self.rc), "controllers,", len(self.materials) + 3, "materials,",
               len(self.boxes), "boxes,", painted, "container textures")
 
 
