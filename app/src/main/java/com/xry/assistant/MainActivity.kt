@@ -48,7 +48,7 @@ class MainActivity : Activity() {
     private lateinit var speedChips: List<TextView>
 
     private var image: Pixels? = null
-    private var rendered: Bitmap? = null
+    private var job: Job? = null
     private var style = Style.SHADED
     private var speed = Speed.BALANCED
     private var detail = 0.6f
@@ -185,9 +185,10 @@ class MainActivity : Activity() {
     private fun refresh() {
         val source = image ?: return
         val id = ++previewId
-        val (st, sp, d) = Triple(style, speed, detail)
+        val st = style; val sp = speed; val d = detail; val size = pen
+        job = null
         val scale = resources.displayMetrics.widthPixels * 0.8f / source.w
-        val brush = (pen / scale).coerceAtLeast(0.8f)
+        val brush = (size / scale).coerceAtLeast(0.8f)
         status.text = "أحضّر المعاينة…"
         background {
             if (id != previewId) return@background
@@ -197,7 +198,7 @@ class MainActivity : Activity() {
             val time = Plan(strokes.map { s -> Stroke(FloatArray(s.points.size) { s.points[it] * scale }, s.color) }, sp, 16).millis
             runOnUiThread {
                 if (id != previewId) return@runOnUiThread
-                rendered = bitmap
+                job = Job(source, bitmap, strokes, brush, st, d, size, sp)
                 preview.setImageBitmap(bitmap)
                 status.text = "${strokes.size} خط  •  الوقت تقريبًا ${XryService.clock(time)}" +
                     if (st == Style.COLOR) "\nالألوان هنا تقريبية، والنهائية حسب ألوان لعبتك" else ""
@@ -224,14 +225,15 @@ class MainActivity : Activity() {
     }
 
     private fun begin() {
-        val source = image; val bitmap = rendered; val service = XryService.instance
+        val ready = job; val service = XryService.instance
         when {
-            source == null || bitmap == null -> status.text = "اختر صورة أول"
+            image == null -> status.text = "اختر صورة أول"
+            ready == null -> status.text = "انتظر المعاينة تخلص"
             service == null -> status.text = "فعّل Xry من «إمكانية الوصول» أول"
             else -> {
                 moveTaskToBack(true)
                 // Lets the drawing app come back to the front first.
-                preview.postDelayed({ service.place(Job(source, bitmap, style, detail, pen, speed)) }, 600)
+                preview.postDelayed({ service.place(ready) }, 600)
             }
         }
     }

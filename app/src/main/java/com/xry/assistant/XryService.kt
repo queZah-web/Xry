@@ -35,8 +35,11 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
-/** What the studio hands over: the picture, how to draw it, and its on-screen preview. */
-class Job(val image: Pixels, val preview: Bitmap, val style: Style, val detail: Float, val pen: Float, val speed: Speed)
+/** What the studio hands over. [strokes] were planned for a brush [brush] wide, in the pixels of [image]. */
+class Job(
+    val image: Pixels, val preview: Bitmap, val strokes: List<Stroke>, val brush: Float,
+    val style: Style, val detail: Float, val pen: Float, val speed: Speed,
+)
 
 /** Places the drawing over another app, then moves the finger to draw it. All state lives on the main thread. */
 class XryService : AccessibilityService() {
@@ -176,12 +179,14 @@ class XryService : AccessibilityService() {
         overlay.removeView(view)
         frame = null
         showBar("أجهّز الرسمة…", emptyList())
-        val sample = if (Build.VERSION.SDK_INT >= 30) (1000 / display.refreshRate).toLong().coerceIn(4, 34) else 100L
+        val sample = if (Build.VERSION.SDK_INT >= 30) (1000 / refreshRate()).toLong().coerceIn(4, 34) else 100L
         worker.execute {
             try {
-                val strokes = Artist(job.image, job.detail, (job.pen / scale).coerceAtLeast(0.8f))
-                    .draw(job.style, IntArray(swatches.size) { swatches[it].rgb })
-                    .map { s -> Stroke(FloatArray(s.points.size) { i -> at[i and 1] + (s.points[i] * scale) }, s.color) }
+                val brush = (job.pen / scale).coerceAtLeast(0.8f)
+                // The preview is reused unless the frame was resized or the real colours are now known.
+                val planned = if (job.style != Style.COLOR && abs(brush / job.brush - 1) < 0.08f) job.strokes
+                else Artist(job.image, job.detail, brush).draw(job.style, IntArray(swatches.size) { swatches[it].rgb })
+                val strokes = planned.map { s -> Stroke(FloatArray(s.points.size) { i -> at[i and 1] + (s.points[i] * scale) }, s.color) }
                 val plan = Plan(strokes, job.speed, sample)
                 main.post {
                     if (bar == null) return@post // Cancelled meanwhile.
@@ -272,6 +277,10 @@ class XryService : AccessibilityService() {
     // ---- Overlay views ----
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** A service has no display of its own, so this asks the window manager. */
+    @Suppress("DEPRECATION")
+    private fun refreshRate() = overlay.defaultDisplay.refreshRate
 
     @Suppress("DEPRECATION")
     private fun screen(): Pair<Int, Int> {
