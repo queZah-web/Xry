@@ -10,9 +10,6 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** A colour button on the screen of the drawing app. */
-class Swatch(val x: Float, val y: Float, val rgb: Int)
-
 /** App settings. The API key is encrypted with a key that never leaves the Android Keystore. */
 class Prefs(context: Context) {
     private val prefs = context.getSharedPreferences("xry", Context.MODE_PRIVATE)
@@ -25,13 +22,16 @@ class Prefs(context: Context) {
         get() = prefs.getString("model", null) ?: DEFAULT_MODEL
         set(value) = prefs.edit().putString("model", value.trim().ifEmpty { DEFAULT_MODEL }).apply()
 
-    /** Colour buttons picked in the app [pkg], as x, y, rgb triples. */
-    fun palette(pkg: String): List<Swatch> = prefs.getString("palette:$pkg", null).orEmpty().split(';').mapNotNull { item ->
-        item.split(',').takeIf { it.size == 3 }?.let { Swatch(it[0].toFloat(), it[1].toFloat(), it[2].toInt()) }
-    }
+    /** The brush width measured last, in screen pixels: the best guess for previews. */
+    var pen: Float
+        get() = prefs.getFloat("pen", 6f)
+        set(value) = prefs.edit().putFloat("pen", value).apply()
 
-    fun savePalette(pkg: String, swatches: List<Swatch>) =
-        prefs.edit().putString("palette:$pkg", swatches.joinToString(";") { "${it.x},${it.y},${it.rgb}" }).apply()
+    fun game(id: String): Game = prefs.getString("game:$id", null)?.let { runCatching { Game.parse(it) }.getOrNull() } ?: Game()
+
+    fun saveGame(id: String, game: Game) = prefs.edit().putString("game:$id", game.json()).apply()
+
+    fun forgetGames() = prefs.edit().apply { prefs.all.keys.filter { it.startsWith("game:") }.forEach(::remove) }.apply()
 
     private fun secret(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

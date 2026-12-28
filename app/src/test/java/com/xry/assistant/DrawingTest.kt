@@ -31,7 +31,7 @@ class DrawingTest {
     }
 
     @Test fun blankPictureDrawsNothing() =
-        Style.entries.forEach { assertEquals(0, Artist(picture { _, _ -> 0xFFFFFF }, 1f, 3f).draw(it, intArrayOf(0)).size) }
+        Style.entries.forEach { assertEquals(0, Artist(picture { _, _ -> 0xFFFFFF }, 1f, 3f).draw(it, intArrayOf(0), bucket = true).size) }
 
     @Test fun plansRespectSystemLimits() {
         val strokes = List(100) { Stroke(floatArrayOf(0f, it.toFloat(), 300f, it.toFloat()), it / 50) }
@@ -48,6 +48,23 @@ class DrawingTest {
         fun arc(r: Float) = Stroke(FloatArray(200) { i -> val t = i / 2 * (100 / r / 99); if (i % 2 == 0) r * kotlin.math.cos(t) else r * kotlin.math.sin(t) })
         fun millis(s: Stroke) = Plan(listOf(s), Speed.BALANCED, 16).batches.single().millis
         assertTrue(millis(arc(8f)) > 2 * millis(arc(200f)))
+    }
+
+    @Test fun longLinesAreSplitWithoutGaps() {
+        val spiral = Stroke(FloatArray(20000) { i -> val t = i / 2 * 0.05f; 600 + t * if (i % 2 == 0) kotlin.math.cos(t) else kotlin.math.sin(t) })
+        val batches = Plan(listOf(spiral), Speed.BALANCED, 16).batches
+        assertTrue(batches.size > 1 && batches.all { it.millis < 25_000 })
+        val parts = batches.flatMap { it.strokes }
+        for ((a, b) in parts.zipWithNext()) assertEquals(a.points.takeLast(2), b.points.take(2))
+        assertEquals(spiral.length, parts.sumOf { it.length.toDouble() }.toFloat(), 1f)
+    }
+
+    @Test fun facesGetFinerLines() {
+        // Faint short marks: too weak for the normal setting, but not inside the focus area.
+        val rgb = IntArray(200 * 200) { val x = it % 200; val y = it / 200; if (y < 8) 0 else if (x % 20 in 8..9 && y % 60 in 10..48) 0xC8C8C8 else 0xFFFFFF }
+        val focus = FloatArray(200 * 200) { if (it % 200 < 100) 1f else 0f }
+        val lines = Artist(Pixels(200, 200, rgb, focus), 0.3f, 2f).draw(Style.LINES).points().filter { it.second > 15 }
+        assertTrue("${lines.count { it.first < 95 }} vs ${lines.count { it.first > 105 }}", lines.count { it.first < 95 } > 5 * lines.count { it.first > 105 } + 10)
     }
 
     @Test fun understandsRequests() {

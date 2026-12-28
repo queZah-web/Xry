@@ -15,13 +15,25 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-/** An opaque RGB image, 0xRRGGBB per pixel. */
-class Pixels(val w: Int, val h: Int, val rgb: IntArray)
+/**
+ * An opaque RGB image, 0xRRGGBB per pixel. [focus] (0..1) marks areas such as faces that deserve finer lines.
+ * [shape] (0..1) is the cut-out subject, whose outline is always drawn; the caller has already whitened the rest.
+ */
+class Pixels(val w: Int, val h: Int, val rgb: IntArray, val focus: FloatArray? = null, val shape: FloatArray? = null)
 
-enum class Style { LINES, SHADED, COLOR }
+enum class Style { LINES, SHADED, COLOR, MANGA, PENCIL, DOTS, ONE_LINE }
+
+/** Paint-bucket details of a stroke that is a single tap: the [area] it should cover, and how to paint it [instead] by brush. */
+class Fill(val area: Float, val instead: List<Stroke>)
 
 /** One finger drag. [points] holds x0, y0, x1, y1, … and [color] is an index into the palette, or -1 for the current pen. */
-class Stroke(val points: FloatArray, val color: Int = -1) {
+class Stroke(val points: FloatArray, val color: Int = -1, val fill: Fill? = null) {
+    /** This stroke enlarged by [k], then moved by [dx], [dy]. */
+    fun placed(k: Float, dx: Float, dy: Float): Stroke = Stroke(
+        FloatArray(points.size) { points[it] * k + if (it and 1 == 0) dx else dy }, color,
+        fill?.let { f -> Fill(f.area * k * k, f.instead.map { it.placed(k, dx, dy) }) },
+    )
+
     val length: Float = (2 until points.size step 2).sumOf {
         hypot((points[it] - points[it - 2]).toDouble(), (points[it + 1] - points[it - 1]).toDouble())
     }.toFloat()
@@ -32,7 +44,10 @@ class Stroke(val points: FloatArray, val color: Int = -1) {
  *
  * LINES: flow-guided difference of Gaussians, thinned to centre lines and traced.
  * SHADED: the same outlines plus lines that follow the shape of the subject and pack closer where it is darker.
- * COLOR: areas filled with the nearest palette colours, then outlined with the darkest one.
+ * COLOR: areas filled with the nearest palette colours, by brush or paint bucket, then outlined with the darkest one.
+ * MANGA: outlines, solid blacks and one hatched mid tone.
+ * PENCIL: straight hatching in up to four crossed layers.
+ * DOTS: blue-noise stippling. ONE_LINE: a single spiral that swings with the darkness.
  *
  * Pure Kotlin, so it runs in unit tests. [detail] is 0..1; [pen] is the brush width in the pixels of [image].
  */
@@ -41,25 +56,50 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
     private val h = image.h
     private val gray = stretch(FloatArray(w * h) { luma(image.rgb[it]) })
 
-    fun draw(style: Style, palette: IntArray = intArrayOf()): List<Stroke> = when (style) {
+    /** [paper] is the colour of the empty canvas. [bucket] allows taps with the paint bucket for large areas. */
+    fun draw(style: Style, palette: IntArray = intArrayOf(), paper: Int = WHITE, bucket: Boolean = false): List<Stroke> = when (style) {
         Style.LINES -> lines(detail)
         Style.SHADED -> lines(detail * 0.6f) + shading()
-        Style.COLOR -> fills(palette) + lines(detail * 0.7f).map { Stroke(it.points, darkest(palette)) }
+        Style.COLOR -> fills(palette, paper, bucket) + lines(detail * 0.7f).map { Stroke(it.points, darkest(palette)) }
+        Style.MANGA -> manga()
+        Style.PENCIL -> lines(detail * 0.7f) + pencil()
+        Style.DOTS -> dots(2500 + (4000 * detail).toInt()).map { (x, y) -> Stroke(floatArrayOf(x, y, x + 0.5f, y + 0.5f)) }
+        Style.ONE_LINE -> oneLine()
     }
 
     // ---- Outlines ----
 
     private fun lines(detail: Float): List<Stroke> {
-        val base = blur(gray, 1.6f - detail)
-        val (tx, ty) = tangents(base, 2.5f, 0f)
-        val sigma = 1.7f - 0.8f * detail
-        val response = flowDog(base, tx, ty, sigma)
-        val weak = -(0.014f - 0.009f * detail)
-        val mask = hysteresis(response, weak, weak * 2.2f)
+        val focus = image.focus
+        val strength = edges(detail)
+        if (focus != null) {
+            val fine = edges(min(1f, detail + 0.4f))
+            for (i in strength.indices) strength[i] += (fine[i] - strength[i]) * focus[i]
+        }
+        image.shape?.let { shape ->
+            val inverse = blur(FloatArray(w * h) { 1 - shape[it] }, 1.2f)
+            val (tx, ty) = tangents(inverse, 2.5f, 0f)
+            val around = flowDog(inverse, tx, ty, 1.4f)
+            for (i in strength.indices) strength[i] = max(strength[i], -around[i] / 0.025f)
+        }
+        val mask = hysteresis(strength, 1f, 2.2f)
         thin(mask)
         // Lines closer than the brush would merge into a blob, so a thick brush keeps only the longer ones.
         val shortest = max(26f - 18f * detail, pen * 1.6f)
-        return link(trace(mask)).map(::smooth).filter { it.length >= shortest }.sortedByDescending { it.length }
+        return link(trace(mask)).map(::smooth).filter { s ->
+            val mid = s.points.size / 4 * 2
+            val close = focus?.get(s.points[mid + 1].toInt() * w + s.points[mid].toInt()) ?: 0f
+            s.length >= shortest * (1 - 0.55f * close)
+        }.sortedByDescending { it.length }
+    }
+
+    /** How strongly each pixel belongs to a line; 1 is just enough. */
+    private fun edges(detail: Float): FloatArray {
+        val base = blur(gray, 1.6f - detail)
+        val (tx, ty) = tangents(base, 2.5f, 0f)
+        val response = flowDog(base, tx, ty, 1.7f - 0.8f * detail)
+        val enough = 0.014f - 0.009f * detail
+        return FloatArray(w * h) { -response[it] / enough }
     }
 
     private fun flowDog(src: FloatArray, tx: FloatArray, ty: FloatArray, sigma: Float): FloatArray {
@@ -103,10 +143,10 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         val mask = BooleanArray(w * h)
         val stack = IntArray(w * h)
         var n = 0
-        for (i in r.indices) if (r[i] < strong) { mask[i] = true; stack[n++] = i }
+        for (i in r.indices) if (r[i] > strong) { mask[i] = true; stack[n++] = i }
         while (n > 0) {
             val i = stack[--n]
-            neighbours(i) { j -> if (!mask[j] && r[j] < weak) { mask[j] = true; stack[n++] = j } }
+            neighbours(i) { j -> if (!mask[j] && r[j] > weak) { mask[j] = true; stack[n++] = j } }
         }
         for (x in 0 until w) { mask[x] = false; mask[(h - 1) * w + x] = false }
         for (y in 0 until h) { mask[y * w] = false; mask[y * w + w - 1] = false }
@@ -252,29 +292,7 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
             val dark = (1f - tone[it]).coerceIn(0f, 1f).pow(1.25f)
             if (dark < pen / widest) Float.MAX_VALUE else max(pen * 1.02f, pen / dark)
         }
-        val cell = 4
-        val gw = w / cell + 1; val gh = h / cell + 1
-        val head = IntArray(gw * gh) { -1 }
-        var px = FloatArray(1 shl 14); var py = FloatArray(1 shl 14); var next = IntArray(1 shl 14)
-        var count = 0
-        fun add(x: Float, y: Float) {
-            if (count == px.size) { px = px.copyOf(count * 2); py = py.copyOf(count * 2); next = next.copyOf(count * 2) }
-            val c = (y / cell).toInt() * gw + (x / cell).toInt()
-            px[count] = x; py[count] = y; next[count] = head[c]; head[c] = count++
-        }
-        fun free(x: Float, y: Float, r: Float): Boolean {
-            val r2 = r * r
-            for (cy in max(0, ((y - r) / cell).toInt())..min(gh - 1, ((y + r) / cell).toInt()))
-                for (cx in max(0, ((x - r) / cell).toInt())..min(gw - 1, ((x + r) / cell).toInt())) {
-                    var k = head[cy * gw + cx]
-                    while (k >= 0) {
-                        val dx = px[k] - x; val dy = py[k] - y
-                        if (dx * dx + dy * dy < r2) return false
-                        k = next[k]
-                    }
-                }
-            return true
-        }
+        val near = Near(w, h)
         val random = Random(7)
         val seeds = (0 until w * h).filter { gap[it] < Float.MAX_VALUE && random.nextInt(3) == 0 }.shuffled(random).sortedBy { (gap[it] / pen).toInt() }
         val strokes = mutableListOf<Stroke>()
@@ -282,7 +300,7 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         val step = 1.5f
         for (seed in seeds) {
             val sx = (seed % w).toFloat(); val sy = (seed / w).toFloat()
-            if (!free(sx, sy, gap[seed])) continue
+            if (!near.free(sx, sy, gap[seed])) continue
             val halves = List(2) { side ->
                 val half = ArrayList<Float>()
                 var x = sx; var y = sy
@@ -292,7 +310,7 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
                     x += dx * step; y += dy * step; walked += step
                     if (x < 1 || y < 1 || x > w - 2 || y > h - 2) break
                     val j = (y + 0.5f).toInt() * w + (x + 0.5f).toInt()
-                    if (gap[j] == Float.MAX_VALUE || !free(x, y, gap[j] * 0.72f)) break
+                    if (gap[j] == Float.MAX_VALUE || !near.free(x, y, gap[j] * 0.72f)) break
                     half += x; half += y
                     val sign = if (tx[j] * dx + ty[j] * dy < 0) -1 else 1
                     dx = tx[j] * sign; dy = ty[j] * sign
@@ -304,56 +322,193 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
             points += sx; points += sy
             points += halves[0]
             if (points.size * step / 2 < max(6f, pen * 1.5f)) continue
-            for (i in points.indices step 2) add(points[i], points[i + 1])
+            for (i in points.indices step 2) near.add(points[i], points[i + 1])
             strokes += Stroke(points.toFloatArray())
         }
         return strokes.sortedByDescending { it.length }
+    }
+
+    // ---- Manga and pencil ----
+
+    private fun manga(): List<Stroke> {
+        val tone = blur(gray, 1.2f)
+        // At most about a third of the picture turns solid, so night scenes keep their shapes.
+        val black = min(0.3f, tone.sortedArray()[w * h / 3])
+        val index = IntArray(w * h) { if (tone[it] <= black && tone[it] < 0.45f) 1 else 0 }
+        absorbSpecks(index, 2, (pen * pen * (16 - 12 * detail)).toInt())
+        val depth = depths { index[it] == 1 }
+        val core = BooleanArray(w * h) { depth[it] > pen / 2 }
+        val solid = contours(core).map(::Stroke).filter { it.length > pen * 2 } + hatch(0f, pen * 0.8f, 0f) { core[it] }
+        val mid = hatch(45f, pen * 3f, pen * 4) { index[it] == 0 && tone[it] < black + 0.2f }
+        return lines(detail * 0.8f) + solid + mid
+    }
+
+    private fun pencil(): List<Stroke> {
+        val tone = blur(gray, 1.6f)
+        val gap = pen * (3.2f - 0.9f * detail)
+        // Each darker tone adds a layer in a new direction.
+        return listOf(0.72f to 50f, 0.46f to -40f, 0.27f to 85f, 0.13f to 10f).flatMap { (level, angle) ->
+            hatch(angle, gap, pen * 3) { tone[it] < level }
+        }
+    }
+
+    /** Parallel lines [gap] apart at [angle] degrees over [inside], dropping those shorter than [least]. */
+    private fun hatch(angle: Float, gap: Float, least: Float, inside: (Int) -> Boolean): List<Stroke> {
+        val dx = cos(angle * PI.toFloat() / 180); val dy = sin(angle * PI.toFloat() / 180)
+        val half = hypot(w.toFloat(), h.toFloat()) / 2
+        val result = mutableListOf<Stroke>()
+        var offset = -half + gap / 2
+        while (offset < half) {
+            val ox = w / 2f - dy * offset; val oy = h / 2f + dx * offset
+            var from = Float.NaN; var last = 0f
+            var t = -half
+            while (t <= half + 1) {
+                val x = ox + dx * t; val y = oy + dy * t
+                val on = t <= half && x >= 0 && y >= 0 && x < w && y < h && inside(y.toInt() * w + x.toInt())
+                if (on) { if (from.isNaN()) from = t; last = t }
+                else if (!from.isNaN() && t - last > 2) {
+                    if (last - from >= least) result += Stroke(floatArrayOf(ox + dx * from, oy + dy * from, ox + dx * last, oy + dy * last))
+                    from = Float.NaN
+                }
+                t += 1f
+            }
+            offset += gap
+        }
+        return result
+    }
+
+    // ---- Dots ----
+
+    /** About [count] points, denser where the picture is darker or has an outline. */
+    private fun dots(count: Int): List<Pair<Float, Float>> {
+        val tone = blur(gray, 1f)
+        val edge = blur(edges(detail * 0.7f).also { e -> for (i in e.indices) e[i] = if (e[i] > 1.5f) 1f else 0f }, 1f)
+        val dark = FloatArray(w * h) { ((1 - tone[it]).coerceIn(0f, 1f).pow(2.4f) + 0.8f * edge[it]).coerceAtMost(1f).let { d -> if (d < 0.05f) 0f else d } }
+        val total = dark.sum()
+        if (total < 1) return emptyList()
+        // Random packing covers about 0.7 of the plane with discs half a gap in radius.
+        val unit = max(sqrt(0.89f * total / count), pen * 0.95f)
+        val near = Near(w, h)
+        val random = Random(7)
+        val result = ArrayList<Pair<Float, Float>>()
+        for (i in (0 until w * h).filter { dark[it] > 0 }.shuffled(random)) {
+            val x = i % w + random.nextFloat() * 0.98f; val y = i / w + random.nextFloat() * 0.98f
+            if (near.free(x, y, unit / sqrt(dark[i]))) { near.add(x, y); result += x to y }
+        }
+        return result
+    }
+
+    /** One spiral from the centre outwards that swings wider where the picture is darker. */
+    private fun oneLine(): List<Stroke> {
+        val tone = blur(gray, 1.6f)
+        val edge = blur(edges(detail * 0.6f).also { e -> for (i in e.indices) e[i] = if (e[i] > 1.5f) 1f else 0f }, 1.2f)
+        if (tone.none { it < 0.9f }) return emptyList()
+        val gap = pen * (3.9f - 1.2f * detail)
+        val wave = pen * 2.3f
+        val radius = min(w, h) / 2f - pen
+        val sx = (w / 2f - pen) / radius; val sy = (h / 2f - pen) / radius
+        val points = ArrayList<Float>()
+        var angle = 0f; var phase = 0f; var swing = 0f
+        while (gap * angle / TURN < radius) {
+            val r = gap * angle / TURN
+            val c = cos(angle); val s = sin(angle)
+            val i = (h / 2f + r * s * sy).toInt().coerceIn(0, h - 1) * w + (w / 2f + r * c * sx).toInt().coerceIn(0, w - 1)
+            val dark = min(1f, (1 - tone[i]).coerceIn(0f, 1f).pow(1.6f) + 0.35f * edge[i])
+            swing += ((if (dark < 0.1f) 0f else dark * gap * 0.6f) - swing) * 0.5f
+            val q = min(radius, max(0f, r + swing * sin(phase)))
+            points += w / 2f + q * c * sx; points += h / 2f + q * s * sy
+            // Plain stretches need few points; the waves need several each.
+            val step = if (swing < 0.3f) min(4f, r * 0.2f + 0.5f) else wave / 8
+            angle += step / max(r * max(sx, sy), 1f); phase += step / wave * TURN
+        }
+        return listOf(Stroke(points.toFloatArray()))
     }
 
     // ---- Colour ----
 
     private fun darkest(palette: IntArray) = palette.indices.minByOrNull { luma(palette[it]) } ?: -1
 
-    private fun fills(palette: IntArray): List<Stroke> {
+    private fun fills(palette: IntArray, paper: Int, bucket: Boolean): List<Stroke> {
         if (palette.isEmpty()) return emptyList()
         // The untouched canvas acts as one more colour that costs nothing to paint.
-        val colors = palette + WHITE
+        val colors = palette + paper
         val labs = colors.map(::lab)
         val smooth = List(3) { c -> blur(FloatArray(w * h) { (image.rgb[it] shr (16 - 8 * c) and 255).toFloat() }, 1.1f - 0.5f * detail) }
+        val nearest = HashMap<Int, Int>()
         var index = IntArray(w * h) { i ->
-            val p = lab((smooth[0][i].toInt() shl 16) or (smooth[1][i].toInt() shl 8) or smooth[2][i].toInt())
-            labs.indices.minByOrNull { k -> distance(p, labs[k]) }!!
+            val rgb = (smooth[0][i].toInt() shl 16) or (smooth[1][i].toInt() shl 8) or smooth[2][i].toInt()
+            nearest.getOrPut(rgb and 0xFCFCFC) { val p = lab(rgb); labs.indices.minByOrNull { k -> distance(p, labs[k]) }!! }
         }
         repeat(2) { index = majority(index, colors.size, max(1, (pen / 2).toInt())) }
         absorbSpecks(index, colors.size, (pen * pen * (20 - 14 * detail)).toInt())
-        val result = mutableListOf<Stroke>()
         val areas = IntArray(colors.size).also { a -> index.forEach { a[it]++ } }
         val order = palette.indices.filter { areas[it] > 0 && distance(labs[it], labs.last()) > 5f }.sortedByDescending { areas[it] }
         val rank = IntArray(colors.size) { order.indexOf(it) }
-        val row = max(1f, pen * 0.8f)
+        val result = mutableListOf<Stroke>()
         for ((turn, c) in order.withIndex()) {
-            var y = row / 2
-            while (y < h) {
-                val base = y.toInt() * w
-                var x = 0
-                while (x < w) {
-                    if (index[base + x] != c) { x++; continue }
-                    val from = x
-                    var end = x
-                    // Run straight across details that a later colour will cover, instead of lifting the brush.
-                    while (x < w && (index[base + x] == c || (rank[index[base + x]] > turn && x - end < pen * 12))) {
-                        if (index[base + x] == c) end = x
-                        x++
-                    }
-                    x = end + 1
-                    // Inset by half a brush so paint stays inside its area.
-                    val a = from + pen / 2; val b = x - pen / 2
-                    if (b > a) result += Stroke(floatArrayOf(a, y, b, y), c)
-                }
-                y += row
-            }
+            if (bucket) result += pour(index, c)
+            // Run straight across details that a later colour will cover, instead of lifting the brush.
+            else result += rows(c, { index[it] == c }, { rank[index[it]] > turn })
         }
         return result
+    }
+
+    /** Horizontal brush strokes over [inside], which may also cross short stretches of [over]. */
+    private fun rows(color: Int, inside: (Int) -> Boolean, over: (Int) -> Boolean): List<Stroke> {
+        val result = mutableListOf<Stroke>()
+        val row = max(1f, pen * 0.8f)
+        var y = row / 2
+        while (y < h) {
+            val base = y.toInt() * w
+            var x = 0
+            while (x < w) {
+                if (!inside(base + x)) { x++; continue }
+                val from = x
+                var end = x
+                while (x < w && (inside(base + x) || (over(base + x) && x - end < pen * 12))) {
+                    if (inside(base + x)) end = x
+                    x++
+                }
+                x = end + 1
+                // Inset by half a brush so paint stays inside its area.
+                val a = from + pen / 2; val b = x - pen / 2
+                if (b > a) result += Stroke(floatArrayOf(a, y, b, y), color)
+            }
+            y += row
+        }
+        return result
+    }
+
+    /** Paints colour [c] by closing a wall around each large area and tapping inside it with the bucket; the rest by brush. */
+    private fun pour(index: IntArray, c: Int): List<Stroke> {
+        val depth = depths { index[it] == c }
+        val core = BooleanArray(w * h) { depth[it] > pen / 2 }
+        val walls = mutableListOf<Stroke>(); val taps = mutableListOf<Stroke>()
+        val poured = BooleanArray(w * h)
+        val seen = BooleanArray(w * h)
+        val stack = IntArray(w * h)
+        for (start in core.indices) {
+            if (!core[start] || seen[start]) continue
+            var n = 0; var at = 0; var seed = start
+            stack[n++] = start; seen[start] = true
+            while (at < n) {
+                val i = stack[at++]
+                if (depth[i] > depth[seed]) seed = i
+                if (i % w > 0 && core[i - 1] && !seen[i - 1]) { seen[i - 1] = true; stack[n++] = i - 1 }
+                if (i % w < w - 1 && core[i + 1] && !seen[i + 1]) { seen[i + 1] = true; stack[n++] = i + 1 }
+                if (i >= w && core[i - w] && !seen[i - w]) { seen[i - w] = true; stack[n++] = i - w }
+                if (i < w * (h - 1) && core[i + w] && !seen[i + w]) { seen[i + w] = true; stack[n++] = i + w }
+            }
+            // A bucket costs a couple of seconds, so it must save more brushing than that, and needs room for the tap.
+            if (n < pen * pen * 60 || depth[seed] < pen * 2.5f) continue
+            val part = BooleanArray(w * h); for (k in 0 until n) { part[stack[k]] = true; poured[stack[k]] = true }
+            walls += contours(part).map { Stroke(it, c) }
+            val x = seed % w + 0.5f; val y = seed / w + 0.5f
+            taps += Stroke(floatArrayOf(x, y, x, y), c, Fill(n.toFloat(), rows(c, { part[it] }, { false })))
+        }
+        // The walls already cover half a brush on either side of the poured cores.
+        val far = depths { !poured[it] }
+        return walls + rows(c, { index[it] == c && far[it] > pen / 2 + 0.5f }, { false }) + taps
     }
 
     /** Repaints connected areas smaller than [least] pixels with the colour most common around them. */
@@ -389,6 +544,61 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
             }
         }
         return out
+    }
+
+    // ---- Shapes ----
+
+    /** Distance from each pixel of [inside] to the nearest pixel outside it; the picture's border counts as outside. */
+    private fun depths(inside: (Int) -> Boolean): FloatArray {
+        val d = FloatArray(w * h) { if (inside(it)) 1e6f else 0f }
+        fun at(x: Int, y: Int) = if (x < 0 || y < 0 || x >= w || y >= h) 0f else d[y * w + x]
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            if (d[i] > 0) d[i] = min(min(at(x - 1, y), at(x, y - 1)) + 1, min(at(x - 1, y - 1), at(x + 1, y - 1)) + DIAGONAL).coerceAtMost(d[i])
+        }
+        for (y in h - 1 downTo 0) for (x in w - 1 downTo 0) {
+            val i = y * w + x
+            if (d[i] > 0) d[i] = min(min(at(x + 1, y), at(x, y + 1)) + 1, min(at(x + 1, y + 1), at(x - 1, y + 1)) + DIAGONAL).coerceAtMost(d[i])
+        }
+        return d
+    }
+
+    /** Closed loops around every part and hole of [m]. They follow pixel edges, so they never leave a gap. */
+    private fun contours(m: BooleanArray): List<FloatArray> {
+        fun on(x: Int, y: Int) = x in 0 until w && y in 0 until h && m[y * w + x]
+        // Edges are walked with the inside on the right: 0 east along a top edge, 1 south, 2 west, 3 north.
+        val seen = BooleanArray((w + 1) * (h + 1))
+        val stepX = intArrayOf(1, 0, -1, 0); val stepY = intArrayOf(0, 1, 0, -1)
+        fun edge(x: Int, y: Int, dir: Int) = when (dir) {
+            0 -> on(x, y) && !on(x, y - 1)
+            1 -> on(x - 1, y) && !on(x, y)
+            2 -> on(x - 1, y - 1) && !on(x - 1, y)
+            else -> on(x, y - 1) && !on(x - 1, y - 1)
+        }
+        val result = mutableListOf<FloatArray>()
+        // Every loop, outer or hole, has at least one top edge, so scanning those finds them all.
+        for (sy in 0 until h) for (sx in 0 until w) {
+            if (!edge(sx, sy, 0) || seen[sy * (w + 1) + sx]) continue
+            val px = ArrayList<Int>(); val py = ArrayList<Int>()
+            var x = sx; var y = sy; var dir = 0
+            do {
+                if (dir == 0) seen[y * (w + 1) + x] = true
+                px += x; py += y
+                x += stepX[dir]; y += stepY[dir]
+                // Turning right first keeps diagonal neighbours apart, matching the four-way flood of a bucket.
+                dir = intArrayOf(dir + 1 and 3, dir, dir + 3 and 3).first { edge(x, y, it) }
+            } while (x != sx || y != sy || dir != 0)
+            val n = px.size
+            // Averaging neighbours turns the staircase into a smooth curve that stays connected.
+            val out = FloatArray(2 * n + 2)
+            for (i in 0..n) {
+                var ax = 0; var ay = 0
+                for (k in -2..2) { val j = Math.floorMod(i + k, n); ax += px[j]; ay += py[j] }
+                out[2 * i] = ax / 5f; out[2 * i + 1] = ay / 5f
+            }
+            result += out
+        }
+        return result
     }
 
     // ---- Image maths ----
@@ -451,6 +661,8 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
 
     companion object {
         const val WHITE = 0xFFFFFF
+        private const val TURN = 2 * PI.toFloat()
+        private const val DIAGONAL = 1.4142f
 
         /** Used for previews until the real colours are picked from the drawing app. */
         val PREVIEW_PALETTE = intArrayOf(
@@ -460,7 +672,7 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
 
         fun luma(rgb: Int) = (0.299f * (rgb shr 16 and 255) + 0.587f * (rgb shr 8 and 255) + 0.114f * (rgb and 255)) / 255f
 
-        private fun lab(rgb: Int): FloatArray {
+        fun lab(rgb: Int): FloatArray {
             fun lin(v: Int) = (v / 255f).let { if (it <= 0.04045f) it / 12.92f else ((it + 0.055f) / 1.055f).pow(2.4f) }
             val r = lin(rgb shr 16 and 255); val g = lin(rgb shr 8 and 255); val b = lin(rgb and 255)
             val l = cbrt(0.4122f * r + 0.5363f * g + 0.0515f * b)
@@ -473,6 +685,39 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
             )
         }
 
-        private fun distance(a: FloatArray, b: FloatArray) = sqrt((a[0] - b[0]).pow(2) + 2 * ((a[1] - b[1]).pow(2) + (a[2] - b[2]).pow(2)))
+        fun distance(a: FloatArray, b: FloatArray) = sqrt((a[0] - b[0]).pow(2) + 2 * ((a[1] - b[1]).pow(2) + (a[2] - b[2]).pow(2)))
     }
+}
+
+/** Points on a grid, for asking whether any lies within some distance. */
+private class Near(w: Int, h: Int) {
+    private val gw = w / CELL + 1
+    private val gh = h / CELL + 1
+    private val head = IntArray(gw * gh) { -1 }
+    private var px = FloatArray(1 shl 14)
+    private var py = FloatArray(1 shl 14)
+    private var next = IntArray(1 shl 14)
+    private var count = 0
+
+    fun add(x: Float, y: Float) {
+        if (count == px.size) { px = px.copyOf(count * 2); py = py.copyOf(count * 2); next = next.copyOf(count * 2) }
+        val c = (y / CELL).toInt() * gw + (x / CELL).toInt()
+        px[count] = x; py[count] = y; next[count] = head[c]; head[c] = count++
+    }
+
+    fun free(x: Float, y: Float, r: Float): Boolean {
+        val r2 = r * r
+        for (cy in max(0, ((y - r) / CELL).toInt())..min(gh - 1, ((y + r) / CELL).toInt()))
+            for (cx in max(0, ((x - r) / CELL).toInt())..min(gw - 1, ((x + r) / CELL).toInt())) {
+                var k = head[cy * gw + cx]
+                while (k >= 0) {
+                    val dx = px[k] - x; val dy = py[k] - y
+                    if (dx * dx + dy * dy < r2) return false
+                    k = next[k]
+                }
+            }
+        return true
+    }
+
+    private companion object { const val CELL = 4 }
 }

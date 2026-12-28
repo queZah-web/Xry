@@ -2,9 +2,6 @@ package com.xry.assistant
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.RectF
 import com.anthropic.client.okhttp.AnthropicOkHttpClient
 import com.anthropic.errors.AnthropicIoException
 import com.anthropic.errors.AnthropicServiceException
@@ -15,8 +12,6 @@ import com.anthropic.models.beta.AnthropicBeta
 import com.anthropic.models.beta.messages.BetaOutputConfig
 import com.anthropic.models.beta.messages.BetaStopReason
 import com.anthropic.models.beta.messages.MessageCreateParams
-import com.caverock.androidsvg.SVG
-import com.caverock.androidsvg.SVGParseException
 
 /** An error whose message is ready to show to the user. */
 class UserError(message: String) : Exception(message)
@@ -55,19 +50,7 @@ class Designer(context: Context) {
         val text = message.content().mapNotNull { it.text().orElse(null)?.text() }.joinToString("")
         val start = text.indexOf("<svg"); val end = text.lastIndexOf("</svg>")
         if (start < 0 || end < start) throw UserError("الذكاء ما أعطى رسمة. حاول مرة ثانية")
-        return render(text.substring(start, end + 6))
-    }
-
-    private fun render(source: String): Bitmap = try {
-        val svg = SVG.getFromString(source)
-        svg.setDocumentWidth("100%"); svg.setDocumentHeight("100%")
-        Bitmap.createBitmap(1000, 1000, Bitmap.Config.ARGB_8888).also {
-            val canvas = Canvas(it)
-            canvas.drawColor(Color.WHITE)
-            svg.renderToCanvas(canvas, RectF(0f, 0f, 1000f, 1000f))
-        }
-    } catch (e: SVGParseException) {
-        throw UserError("الرسمة وصلت ناقصة. حاول مرة ثانية")
+        return Library.render(text.substring(start, end + 6), 1200)
     }
 
     private companion object {

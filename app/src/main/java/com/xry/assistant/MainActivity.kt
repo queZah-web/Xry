@@ -3,14 +3,17 @@ package com.xry.assistant
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -19,12 +22,18 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.util.Log
+import android.util.LruCache
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.GridView
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -33,129 +42,214 @@ import android.widget.SeekBar
 import android.widget.TextView
 import java.util.concurrent.Executors
 
-/** The studio: choose a picture, tune how it is drawn, and see the result before drawing it. */
+/** The studio, in three steps: choose a picture, tune the drawing, then draw it in another app. */
 class MainActivity : Activity() {
+    /** A tile in the grid. [thumb] runs in the background; [key] identifies it in the cache. */
+    private class Tile(val key: String, val label: String, val thumb: () -> Bitmap?, val hold: (() -> Unit)? = null, val open: () -> Unit)
+
     private val worker = Executors.newSingleThreadExecutor()
     private val loader = Executors.newFixedThreadPool(4)
+    private val searcher = Executors.newSingleThreadExecutor()
     private lateinit var prefs: Prefs
+    private lateinit var gallery: Gallery
     private lateinit var listener: Listener
-    private lateinit var status: TextView
-    private lateinit var preview: ImageView
-    private lateinit var results: LinearLayout
-    private lateinit var input: EditText
-    private lateinit var serviceRow: TextView
-    private lateinit var styleChips: List<TextView>
-    private lateinit var speedChips: List<TextView>
+    private lateinit var steps: List<TextView>
+    private lateinit var pages: List<View>
 
-    private var image: Pixels? = null
-    private var job: Job? = null
-    private var style = Style.SHADED
-    private var speed = Speed.BALANCED
-    private var detail = 0.6f
-    private var pen = 6f
-    private var previewId = 0
+    // Step 1
+    private lateinit var input: EditText
+    private lateinit var hint: TextView
+    private lateinit var sections: List<TextView>
+    private val tiles = Tiles()
+    private var section = 0
     private var searchId = 0
+
+    // Step 2
+    private lateinit var preview: PreviewView
+    private lateinit var status: TextView
+    private lateinit var styleChips: List<TextView>
+    private lateinit var detailBar: SeekBar
+    private lateinit var cutChip: TextView
+    private lateinit var faceChip: TextView
+    private var title = ""
+    /** The chosen picture before and after cropping and turning. */
+    private var original: Bitmap? = null
+    private var picture: Bitmap? = null
+    private var look = Look()
+    private var speed = Speed.BALANCED
+    /** The brush width in screen pixels, or 0 to measure it while drawing. */
+    private var pen = 0f
+    private var previewId = 0
+    private var job: Job? = null
+    /** What the phone found in [picture]; null until asked for. */
+    private var faces: FloatArray? = null
+    private var facesOf: Bitmap? = null
+    private var subject: FloatArray? = null
+    private var subjectOf: Bitmap? = null
+
+    // Step 3
+    private lateinit var summary: TextView
+    private lateinit var serviceRow: TextView
+    private lateinit var speedChips: List<TextView>
+    private lateinit var penChips: List<TextView>
+    private lateinit var penBar: View
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         prefs = Prefs(this)
-        listener = Listener(this, { text, final -> status.text = text; if (final) search(Request.subject(text)) }, { status.text = it })
+        gallery = Gallery(this)
+        listener = Listener(this, { text, final -> hint.text = text; if (final) search(Request.subject(text)) }, { hint.text = it })
         setContentView(build())
+        step(0)
+        browse(if (gallery.list().isEmpty()) 1 else 0)
         if (state == null) receive(intent)
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
-
-    override fun onResume() {
-        super.onResume()
-        serviceRow.text = if (XryService.instance != null) "✅ الرسم مفعّل" else "⚠️ اضغط هنا وفعّل Xry من «إمكانية الوصول» حتى يقدر يرسم"
-    }
+    override fun onResume() { super.onResume(); markDrawing() }
+    override fun onPause() { listener.cancel(); super.onPause() }
+    override fun onDestroy() { listener.destroy(); worker.shutdownNow(); loader.shutdownNow(); searcher.shutdownNow(); super.onDestroy() }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, granted: IntArray) {
         if (granted.firstOrNull() == PackageManager.PERMISSION_GRANTED) listen()
     }
 
-    override fun onPause() { listener.cancel(); super.onPause() }
-    override fun onDestroy() { listener.destroy(); worker.shutdownNow(); loader.shutdownNow(); super.onDestroy() }
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        val now = pages.indexOfFirst { it.visibility == View.VISIBLE }
+        @Suppress("DEPRECATION")
+        if (now > 0) step(now - 1) else super.onBackPressed()
+    }
 
     private fun receive(intent: Intent) {
         if (intent.action != Intent.ACTION_SEND) return
         @Suppress("DEPRECATION")
-        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uri -> open { load(uri) } }
+        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uri -> open("صورة") { load(uri) } }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-        if (result == RESULT_OK) data?.data?.let { uri -> open { load(uri) } }
+        if (result == RESULT_OK) data?.data?.let { uri -> open("صورة") { load(uri) } }
     }
 
-    private fun listen() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-            return requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-        if (listener.active) { listener.cancel(); status.text = READY } else { status.text = "🎤 قل شنو أرسم…"; listener.start() }
-    }
-
-    // ---- Getting a picture ----
-
-    private fun background(work: () -> Unit) = worker.execute {
+    private fun background(say: TextView, work: () -> Unit) = worker.execute {
         try {
             work()
         } catch (e: InterruptedException) {
             // The screen was closed.
         } catch (e: Exception) {
             if (e !is UserError) Log.e("Xry", "Studio task failed", e)
-            runOnUiThread { status.text = if (e is UserError) e.message else "صار خطأ: ${e.message}" }
+            runOnUiThread { say.text = if (e is UserError) e.message else "صار خطأ: ${e.message}" }
         }
     }
 
-    private fun open(get: () -> Bitmap) {
-        status.text = "أفتح الصورة…"
-        background { get().let(::pixels).let { p -> runOnUiThread { image = p; refresh() } } }
+    // ---- Step 1: choosing ----
+
+    private fun listen() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            return requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        if (listener.active) { listener.cancel(); hint.text = "" } else { hint.text = "🎤 قل شنو أرسم…"; listener.start() }
     }
+
+    /** Section 0 holds the user's own drawings, the others the built-in ones. */
+    private fun browse(index: Int) {
+        section = index
+        val id = ++searchId
+        mark(sections, index)
+        hint.text = ""
+        if (index == 0) {
+            val saved = gallery.list()
+            if (saved.isEmpty()) hint.text = "رسماتك تنحفظ هنا أول ما ترسم"
+            tiles.set(saved.map { s ->
+                Tile("g${s.id}", s.title, s::thumb, hold = {
+                    AlertDialog.Builder(this).setMessage("تحذف هذه الرسمة؟").setNegativeButton("لا", null)
+                        .setPositiveButton("احذف") { _, _ -> gallery.delete(s.id); if (section == 0) browse(0) }.show()
+                }) { open(s.title, s.look, s::picture) }
+            })
+            return
+        }
+        tiles.set(emptyList())
+        searcher.execute {
+            val found = Library.all(this).filter { it.group == index - 1 }.map(::tile)
+            runOnUiThread { if (id == searchId) tiles.set(found) }
+        }
+    }
+
+    private fun tile(d: Drawing) = Tile("d${d.name}${d.group}", d.name, { d.render(180) }) { open(d.name, Look(Style.COLOR, 0.7f)) { trim(d.render(1200)) } }
 
     private fun search(name: String) {
-        if (name.isEmpty()) { status.text = "قل أو اكتب اسم شيء، مثل: أسد"; return }
+        if (name.isEmpty()) { hint.text = "قل أو اكتب اسم شيء، مثل: أسد"; return }
         input.setText(name)
-        status.text = "أدور صور «$name»…"
-        results.removeAllViews()
-        // Works even when the built-in search fails: pictures shared from the browser open here.
-        results.addView(TextView(this).apply {
-            text = "🌐 صور Google\nشارك الصورة إلى Xry"; textSize = 12f; gravity = Gravity.CENTER; setTextColor(Color.WHITE); background = card("#1C2233")
-            setOnClickListener {
-                val url = "https://www.google.com/search?udm=2&q=" + Uri.encode("$name رسم")
-                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: android.content.ActivityNotFoundException) { status.text = "ما لقيت متصفح" }
-            }
-        }, LinearLayout.LayoutParams(dp(120), dp(96)).apply { marginEnd = dp(8) })
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(input.windowToken, 0)
         val id = ++searchId
-        background {
-            val found = ImageSearch.find(name)
+        mark(sections, -1); section = -1
+        hint.text = "أدور «$name»…"
+        val google = Tile("google", "صور Google", { null }) {
+            val url = "https://www.google.com/search?udm=2&q=" + Uri.encode("$name رسم")
+            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: ActivityNotFoundException) { hint.text = "ما لقيت متصفح" }
+        }
+        searcher.execute {
+            val own = Library.search(this, name).map(::tile)
+            runOnUiThread { if (id == searchId) { tiles.set(own + google); hint.text = "أدور بالإنترنت بعد…" } }
+            var failure: String? = null
+            val online = try { ImageSearch.find(name) } catch (e: UserError) { failure = e.message; emptyList() }
+                .map { f -> Tile(f.thumb, "", { ImageSearch.load(f.thumb) }) { open(name) { ImageSearch.load(f.full) } } }
             runOnUiThread {
                 if (id != searchId) return@runOnUiThread
-                status.text = if (found.isEmpty()) "ما لقيت صور لـ «$name». جرّب اسمًا ثانيًا" else "اختر صورة"
-                found.forEach(::addResult)
+                tiles.set(own + online + google)
+                hint.text = when {
+                    own.isEmpty() && online.isEmpty() -> (failure ?: "ما لقيت «$name»") + ". جرّب صور Google: شارك الصورة إلى Xry"
+                    failure != null -> "الإنترنت ما رد، بس هذه رسمات جاهزة"
+                    else -> "اختر وحدة. وإذا تفتح صور Google، شارك الصورة إلى Xry"
+                }
             }
-        }
-    }
-
-    private fun addResult(found: Found) {
-        val view = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = card("#FFFFFF"); clipToOutline = true
-            setOnClickListener { open { ImageSearch.load(found.full) } }
-        }
-        results.addView(view, LinearLayout.LayoutParams(dp(96), dp(96)).apply { marginEnd = dp(8) })
-        loader.execute {
-            val thumb = try { ImageSearch.load(found.thumb) } catch (e: UserError) { null }
-            runOnUiThread { if (thumb != null) view.setImageBitmap(thumb) else results.removeView(view) }
         }
     }
 
     private fun design() {
         val name = Request.subject(input.text.toString())
-        if (name.isEmpty()) { status.text = "اكتب أول شنو تريد أرسم"; return }
-        if (prefs.apiKey.isEmpty()) { status.text = "التصميم بالذكاء يحتاج مفتاح API"; return settings() }
-        status.text = "✨ الذكاء يصمم «$name»… ممكن ياخذ دقيقة"
-        background { Designer(this).design(name).let(::pixels).let { p -> runOnUiThread { image = p; refresh() } } }
+        if (name.isEmpty()) { hint.text = "اكتب أول شنو تريد أصمم، مثل: قطة تركب دراجة"; return }
+        if (prefs.apiKey.isEmpty()) { hint.text = "التصميم بالذكاء يحتاج مفتاح API"; return settings() }
+        hint.text = "✨ الذكاء يصمم «$name»… ممكن ياخذ دقيقة"
+        background(hint) { val b = trim(Designer(this).design(name)); runOnUiThread { hint.text = ""; accept(name, Look(Style.COLOR, 0.7f), b) } }
+    }
+
+    private fun lettering() {
+        val box = column()
+        val text = EditText(this).apply { hint = "اكتب اسمك أو أي كلمة"; setText(input.text) }
+        box.addView(text)
+        val shown = ImageView(this).apply { adjustViewBounds = true; contentDescription = "معاينة الخط" }
+        var font = 0; var ornament = 1
+        fun draw() { val t = text.text.toString().trim(); shown.setImageBitmap(Lettering.write(this, t.ifEmpty { "إكس راي" }, font, ornament)) }
+        lateinit var fonts: List<TextView>; lateinit var ornaments: List<TextView>
+        fonts = Lettering.FONTS.mapIndexed { i, f -> chip(f.first) { font = i; mark(fonts, i); draw() } }
+        ornaments = Lettering.ORNAMENTS.mapIndexed { i, n -> chip(n) { ornament = i; mark(ornaments, i); draw() } }
+        mark(fonts, font); mark(ornaments, ornament)
+        box.addView(strip(fonts)); box.addView(strip(ornaments))
+        box.addView(shown, LinearLayout.LayoutParams(-1, dp(280)))
+        text.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = draw()
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        draw()
+        AlertDialog.Builder(this).setTitle("خط وزخرفة").setView(ScrollView(this).apply { addView(box) }).setNegativeButton("إلغاء", null)
+            .setPositiveButton("استخدمها") { _, _ ->
+                val t = text.text.toString().trim()
+                if (t.isEmpty()) hint.text = "ما كتبت شي" else accept(t, Look(Style.MANGA, 0.8f), trim(Lettering.write(this, t, font, ornament)))
+            }.show()
+    }
+
+    private fun open(name: String, wanted: Look = look, get: () -> Bitmap) {
+        hint.text = "أفتح الصورة…"
+        background(hint) { val b = get(); runOnUiThread { hint.text = ""; accept(name, wanted, b) } }
+    }
+
+    private fun accept(name: String, wanted: Look, b: Bitmap) {
+        title = name; original = b; look = wanted
+        detailBar.progress = (look.detail * 100).toInt()
+        change(b)
+        step(1)
     }
 
     private fun load(uri: Uri): Bitmap {
@@ -165,81 +259,115 @@ class MainActivity : Activity() {
         }
         return ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / WORK_SIZE))
+            decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 1200))
         }
     }
 
-    /** Scales to the working size over white, so transparent pictures keep a clean background. */
-    private fun pixels(source: Bitmap): Pixels {
-        val k = WORK_SIZE.toFloat() / maxOf(source.width, source.height)
-        val w = (source.width * k).toInt().coerceAtLeast(16); val h = (source.height * k).toInt().coerceAtLeast(16)
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        Canvas(out).apply { drawColor(Color.WHITE); drawBitmap(source, null, android.graphics.Rect(0, 0, w, h), Paint(Paint.FILTER_BITMAP_FLAG)) }
-        val data = IntArray(w * h).also { out.getPixels(it, 0, w, 0, 0, w, h) }
-        for (i in data.indices) data[i] = data[i] and 0xFFFFFF
-        return Pixels(w, h, data)
+    /** Cuts away empty white margins, so the drawing fills its frame. */
+    private fun trim(b: Bitmap): Bitmap {
+        val data = IntArray(b.width * b.height).also { b.getPixels(it, 0, b.width, 0, 0, b.width, b.height) }
+        val r = Rect(b.width, b.height, 0, 0)
+        for (i in data.indices) if (Screen.gap(data[i], Color.WHITE) > 12) {
+            val x = i % b.width; val y = i / b.width
+            if (x < r.left) r.left = x; if (x > r.right) r.right = x; if (y < r.top) r.top = y; if (y > r.bottom) r.bottom = y
+        }
+        if (r.width() < 16 || r.height() < 16) return b
+        r.inset(-b.width / 50, -b.width / 50); r.intersect(0, 0, b.width, b.height)
+        return Bitmap.createBitmap(b, r.left, r.top, r.width(), r.height())
     }
 
-    // ---- Preview ----
+    // ---- Step 2: tuning ----
+
+    private fun change(b: Bitmap) { picture = b; preview.show(b); refresh() }
+
+    private fun crop() {
+        val source = picture ?: return
+        val dialog = Dialog(this, android.R.style.Theme_Material_NoActionBar)
+        val view = CropView(this, source)
+        val box = column().apply {
+            setBackgroundColor(Color.parseColor("#10131C"))
+            addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(line(button("قص", BLUE) { change(view.result()); dialog.dismiss() }, button("إلغاء") { dialog.dismiss() }))
+            fit(this)
+        }
+        dialog.setContentView(box)
+        dialog.show()
+    }
+
+    private fun turn(matrix: Matrix) { picture?.let { change(Bitmap.createBitmap(it, 0, 0, it.width, it.height, matrix, true)) } }
+
+    /** Scales to the working size over white, then applies the cut-out and face focus the user asked for. */
+    private fun prepare(source: Bitmap, look: Look): Pixels {
+        val k = WORK_SIZE.toFloat() / maxOf(source.width, source.height)
+        val w = (source.width * k).toInt().coerceAtLeast(32); val h = (source.height * k).toInt().coerceAtLeast(32)
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(out).apply { drawColor(Color.WHITE); drawBitmap(source, null, Rect(0, 0, w, h), Paint(Paint.FILTER_BITMAP_FLAG)) }
+        val data = IntArray(w * h).also { out.getPixels(it, 0, w, 0, 0, w, h) }
+        if (look.face && facesOf !== source) { faces = Vision(this).faces(out); facesOf = source }
+        if (look.cut && subjectOf !== source) { subject = Vision(this).subject(out); subjectOf = source }
+        val shape = if (look.cut) subject!!.let { m -> FloatArray(m.size) { ((m[it] - 0.35f) / 0.3f).coerceIn(0f, 1f) } } else null
+        for (i in data.indices) {
+            var rgb = data[i] and 0xFFFFFF
+            if (shape != null) {
+                fun mix(shift: Int) = (255 + ((rgb shr shift and 255) - 255) * shape[i]).toInt() shl shift
+                rgb = mix(16) or mix(8) or mix(0)
+            }
+            data[i] = rgb
+        }
+        return Pixels(w, h, data, if (look.face) faces else null, shape)
+    }
 
     private fun refresh() {
-        val source = image ?: return
+        val source = picture ?: return
         val id = ++previewId
-        val st = style; val sp = speed; val d = detail; val size = pen
+        val want = look; val sp = speed; val hand = pen
         job = null
-        val scale = resources.displayMetrics.widthPixels * 0.8f / source.w
-        val brush = (size / scale).coerceAtLeast(0.8f)
-        status.text = "أحضّر المعاينة…"
-        background {
+        markLook()
+        status.text = if (want.cut && subjectOf !== source) "أقص الخلفية…" else "أحضّر المعاينة…"
+        background(status) {
             if (id != previewId) return@background
-            val strokes = Artist(source, d, brush).draw(st, Artist.PREVIEW_PALETTE)
+            val pixels = try { prepare(source, want) } catch (e: UserError) {
+                runOnUiThread { if (id == previewId) { look = look.copy(cut = false); refresh(); android.widget.Toast.makeText(this, e.message, android.widget.Toast.LENGTH_LONG).show() } }
+                return@background
+            }
+            val scale = resources.displayMetrics.widthPixels * 0.8f / pixels.w
+            val brush = ((if (hand > 0) hand else prefs.pen) / scale).coerceAtLeast(0.8f)
+            val strokes = Artist(pixels, want.detail, brush).draw(want.style, Artist.PREVIEW_PALETTE)
             if (id != previewId) return@background
-            val bitmap = render(source.w, source.h, strokes, brush)
-            val time = Plan(strokes.map { s -> Stroke(FloatArray(s.points.size) { s.points[it] * scale }, s.color) }, sp, 16).millis
+            val bitmap = PreviewView.render(pixels.w, pixels.h, strokes, brush)
+            val time = Plan(strokes.map { it.placed(scale, 0f, 0f) }, sp, 16).millis
             runOnUiThread {
                 if (id != previewId) return@runOnUiThread
-                job = Job(source, bitmap, strokes, brush, st, d, size, sp)
-                preview.setImageBitmap(bitmap)
-                status.text = "${strokes.size} خط  •  الوقت تقريبًا ${XryService.clock(time)}" +
-                    if (st == Style.COLOR) "\nالألوان هنا تقريبية، والنهائية حسب ألوان لعبتك" else ""
+                job = Job(pixels, bitmap, strokes, brush, want.style, want.detail, hand, sp)
+                preview.show(bitmap, strokes, brush)
+                val face = if (pixels.focus != null) "  •  🙂 وجه" else ""
+                status.text = "${strokes.size} خط  •  الوقت تقريبًا ${XryService.clock(time)}$face"
+                summary.text = "«$title»  •  ${STYLES[want.style.ordinal]}\nالوقت تقريبًا ${XryService.clock(time)}" +
+                    if (want.style == Style.COLOR) "\nسطل التعبئة يخليها أسرع: علّمني أدوات اللعبة أول مرة" else ""
             }
         }
     }
 
-    private fun render(w: Int, h: Int, strokes: List<Stroke>, brush: Float): Bitmap {
-        val k = 1.5f
-        val out = Bitmap.createBitmap((w * k).toInt(), (h * k).toInt(), Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out).apply { drawColor(Color.WHITE); scale(k, k) }
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeWidth = brush; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
-        }
-        val path = Path()
-        for (s in strokes) {
-            path.rewind()
-            path.moveTo(s.points[0], s.points[1])
-            for (i in 2 until s.points.size step 2) path.lineTo(s.points[i], s.points[i + 1])
-            paint.color = if (s.color < 0) Color.BLACK else Artist.PREVIEW_PALETTE[s.color] or (0xFF shl 24)
-            canvas.drawPath(path, paint)
-        }
-        return out
-    }
+    // ---- Step 3: drawing ----
 
     private fun begin() {
-        val ready = job; val service = XryService.instance
+        val ready = job; val service = XryService.instance; val source = picture
         when {
-            image == null -> status.text = "اختر صورة أول"
-            ready == null -> status.text = "انتظر المعاينة تخلص"
-            service == null -> status.text = "فعّل Xry من «إمكانية الوصول» أول"
+            source == null -> summary.text = "اختر صورة أول"
+            ready == null -> summary.text = "انتظر المعاينة تخلص"
+            service == null -> summary.text = "فعّل Xry من «إمكانية الوصول» أول"
             else -> {
+                val name = title; val saved = look
+                worker.execute { try { gallery.save(name, saved, source, ready.preview) } catch (e: java.io.IOException) { Log.w("Xry", "Could not save the drawing", e) } }
                 moveTaskToBack(true)
                 // Lets the drawing app come back to the front first.
-                preview.postDelayed({ service.place(ready) }, 600)
+                preview.postDelayed({ service.place(ready) }, 700)
             }
         }
     }
 
     private fun settings() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(8), dp(24), 0) }
+        val box = column()
         fun field(label: String, value: String, secret: Boolean) = EditText(this).apply {
             setText(value); textDirection = View.TEXT_DIRECTION_LTR; isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -247,109 +375,251 @@ class MainActivity : Activity() {
             box.addView(TextView(context).apply { text = label })
             box.addView(this)
         }
-        val key = field("مفتاح Claude API (اختياري، لزر «صمّم بالذكاء» فقط)", prefs.apiKey, true)
+        val key = field("مفتاح Claude API (اختياري، لزر «صمّم» فقط)", prefs.apiKey, true)
         val model = field("الموديل", prefs.model, false)
         box.addView(TextView(this).apply { text = "المفتاح يُحفظ مشفّرًا داخل هاتفك. استخدامه يُحسب على حسابك في platform.claude.com" })
-        AlertDialog.Builder(this).setTitle("الإعدادات").setView(box).setNegativeButton("إلغاء", null)
-            .setPositiveButton("حفظ") { _, _ ->
-                prefs.apiKey = key.text.toString()
-                prefs.model = model.text.toString()
-                status.text = if (prefs.apiKey.isEmpty()) "بدون مفتاح: كل شيء مجاني ما عدا التصميم بالذكاء" else "تم حفظ المفتاح ✓"
-            }.show()
+        box.addView(button("🎮 انسَ كل الألعاب اللي تعلّمتها") { prefs.forgetGames(); android.widget.Toast.makeText(this, "تم", android.widget.Toast.LENGTH_SHORT).show() }, spaced(16))
+        box.addView(TextView(this).apply {
+            text = "الرسمات الجاهزة: OpenMoji (openmoji.org)، رخصة CC BY-SA 4.0\nالأسماء العربية: Unicode CLDR\nالخطوط: Aref Ruqaa، Rakkas، Lemonada، Reem Kufi، رخصة OFL"
+            textSize = 12f
+        }, spaced(16))
+        AlertDialog.Builder(this).setTitle("الإعدادات").setView(ScrollView(this).apply { addView(box) }).setNegativeButton("إلغاء", null)
+            .setPositiveButton("حفظ") { _, _ -> prefs.apiKey = key.text.toString(); prefs.model = model.text.toString() }.show()
     }
 
     // ---- Layout ----
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun card(color: String) = GradientDrawable().apply { setColor(Color.parseColor(color)); cornerRadius = dp(16).toFloat() }
+    private fun card(color: String, radius: Int = 16) = GradientDrawable().apply { setColor(Color.parseColor(color)); cornerRadius = dp(radius).toFloat() }
+    private fun spaced(top: Int, height: Int = -2, weight: Float = 0f) = LinearLayout.LayoutParams(-1, height, weight).apply { topMargin = dp(top) }
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(dp(16), dp(8), dp(16), dp(12)) }
+
+    private fun button(label: String, color: String = DARK, action: () -> Unit) = TextView(this).apply {
+        text = label; textSize = 14f; gravity = Gravity.CENTER; setTextColor(Color.WHITE); setPadding(dp(6), dp(13), dp(6), dp(13))
+        background = card(color); setOnClickListener { action() }
+    }
+
+    private fun chip(label: String, action: () -> Unit) = button(label, DARK, action).apply { setPadding(dp(14), dp(10), dp(14), dp(10)) }
+
+    private fun line(vararg views: View) = LinearLayout(this).apply {
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        layoutParams = spaced(10)
+        views.forEachIndexed { i, v -> addView(v, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(8) }) }
+    }
+
+    private fun strip(chips: List<View>) = HorizontalScrollView(this).apply {
+        isHorizontalScrollBarEnabled = false
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        layoutParams = spaced(10)
+        addView(LinearLayout(context).apply { chips.forEach { addView(it, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) }) } })
+    }
+
+    private fun heading(text: String) = TextView(this).apply { this.text = text; textSize = 13f; setTextColor(Color.parseColor(GREY)); layoutParams = spaced(16) }
+
+    private fun fit(v: View) {
+        val l = v.paddingLeft; val t = v.paddingTop; val r = v.paddingRight; val b = v.paddingBottom
+        v.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
+                view.setPadding(l + i.left, t + i.top, r + i.right, b + i.bottom)
+            }
+            insets
+        }
+    }
+
+    private fun mark(chips: List<TextView>, chosen: Int) = chips.forEachIndexed { i, c -> c.background = card(if (i == chosen) BLUE else DARK) }
+
+    private fun step(index: Int) {
+        if (index > 0 && picture == null) { hint.text = "اختر صورة أول"; return }
+        pages.forEachIndexed { i, p -> p.visibility = if (i == index) View.VISIBLE else View.GONE }
+        steps.forEachIndexed { i, s ->
+            s.background = card(if (i == index) BLUE else DARK, 24)
+            s.setTextColor(if (i == index) Color.WHITE else Color.parseColor(GREY))
+        }
+        if (index == 0 && section == 0) browse(0)
+        markDrawing()
+    }
+
+    private fun markLook() {
+        mark(styleChips, look.style.ordinal)
+        cutChip.background = card(if (look.cut) BLUE else DARK); faceChip.background = card(if (look.face) BLUE else DARK)
+    }
+
+    private fun markDrawing() {
+        val ready = XryService.instance != null
+        serviceRow.text = if (ready) "✅ الرسم مفعّل" else "⚠️ اضغط هنا وفعّل Xry من «إمكانية الوصول» حتى يقدر يرسم"
+        serviceRow.background = card(if (ready) DARK else "#7A3B12")
+        mark(speedChips, speed.ordinal); mark(penChips, if (pen == 0f) 0 else 1)
+        penBar.visibility = if (pen == 0f) View.GONE else View.VISIBLE
+    }
+
+    private fun slider(max: Int, start: Int, change: (Int) -> Unit) = SeekBar(this).apply {
+        this.max = max; progress = start
+        layoutParams = spaced(4)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar, value: Int, user: Boolean) { if (user) change(value) }
+            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) = refresh()
+        })
+    }
 
     private fun build(): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(dp(16), dp(12), dp(16), dp(24))
+        val root = column()
+        val head = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(context).apply { text = "Xry"; textSize = 22f; setTextColor(Color.WHITE); typeface = android.graphics.Typeface.DEFAULT_BOLD }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(TextView(context).apply { text = "⚙️"; textSize = 20f; setPadding(dp(10), dp(6), dp(10), dp(6)); contentDescription = "الإعدادات"; setOnClickListener { settings() } })
         }
-        fun add(view: View, height: Int = -2, top: Int = 12) =
-            box.addView(view, LinearLayout.LayoutParams(-1, height).apply { topMargin = dp(top) })
-        fun button(label: String, color: String = "#1C2233", action: () -> Unit) = TextView(this).apply {
-            text = label; textSize = 15f; gravity = Gravity.CENTER; setTextColor(Color.WHITE); setPadding(dp(6), dp(14), dp(6), dp(14))
-            background = card(color); setOnClickListener { action() }
-        }
-        fun row(vararg views: View) = add(LinearLayout(this).apply {
-            views.forEachIndexed { i, v -> addView(v, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) marginStart = dp(8) }) }
-        })
-        fun title(text: String) = add(TextView(this).apply { this.text = text; textSize = 14f; setTextColor(Color.parseColor("#A9B1C6")) }, top = 16)
-        fun slider(label: String, max: Int, start: Int, show: (Int) -> String, change: (Int) -> Unit) {
-            val head = TextView(this).apply { text = "$label: ${show(start)}"; textSize = 14f; setTextColor(Color.parseColor("#A9B1C6")) }
-            add(head, top = 16)
-            add(SeekBar(this).apply {
-                this.max = max; progress = start
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(s: SeekBar, value: Int, user: Boolean) { head.text = "$label: ${show(value)}"; change(value) }
-                    override fun onStartTrackingTouch(s: SeekBar) {}
-                    override fun onStopTrackingTouch(s: SeekBar) = refresh()
-                })
-            }, top = 4)
-        }
+        root.addView(head)
+        steps = listOf("١ اختر", "٢ عدّل", "٣ ارسم").mapIndexed { i, t -> button(t) { step(i) }.apply { setPadding(0, dp(9), 0, dp(9)) } }
+        root.addView(line(*steps.toTypedArray()))
+        pages = listOf(choosing(), tuning(), drawing())
+        val holder = FrameLayout(this)
+        pages.forEach { holder.addView(it, FrameLayout.LayoutParams(-1, -1)) }
+        root.addView(holder, spaced(6, 0, 1f))
+        fit(root)
+        return root
+    }
 
-        preview = ImageView(this).apply { background = card("#FFFFFF"); clipToOutline = true; contentDescription = "معاينة الرسمة" }
-        add(preview, dp(300), 0)
-        status = TextView(this).apply { text = READY; textSize = 15f; gravity = Gravity.CENTER; setTextColor(Color.WHITE) }
-        add(status, top = 8)
-        results = LinearLayout(this)
-        add(HorizontalScrollView(this).apply { addView(results); isHorizontalScrollBarEnabled = false }, top = 8)
-        input = EditText(this).apply {
-            hint = "اكتب شنو أرسم: أسد، وردة، سيارة…"; isSingleLine = true; imeOptions = EditorInfo.IME_ACTION_SEARCH
+    private fun choosing(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        input = EditText(context).apply {
+            hint = "شنو أرسم؟ أسد، وردة، سيارة…"; isSingleLine = true; imeOptions = EditorInfo.IME_ACTION_SEARCH
             setOnEditorActionListener { v, _, event ->
                 // A hardware Enter key reports both press and release; act once.
                 if (event == null || event.action == KeyEvent.ACTION_DOWN) search(Request.subject(v.text.toString()))
                 true
             }
         }
-        add(input, top = 4)
-        row(
-            button("🔍 ابحث") { search(Request.subject(input.text.toString())) },
-            button("🎤 تكلم") { listen() },
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(chip("🔍") { search(Request.subject(input.text.toString())) }.apply { contentDescription = "ابحث" })
+            addView(chip("🎤") { listen() }.apply { contentDescription = "تكلم" }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+        })
+        addView(line(
             button("🖼 صورة") {
                 @Suppress("DEPRECATION")
                 startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), 2)
             },
+            button("✍️ خط وزخرفة") { lettering() },
             button("✨ صمّم") { design() },
-        )
-        title("أسلوب الرسم")
-        styleChips = listOf("✏️ خطوط", "🖋 تظليل واقعي", "🎨 ألوان").mapIndexed { i, t -> button(t) { style = Style.entries[i]; mark(); refresh() } }
-        row(*styleChips.toTypedArray())
-        slider("التفاصيل", 100, 60, { "$it%" }) { detail = it / 100f }
-        slider("سماكة القلم (خلّها مثل قلم اللعبة)", 28, 4, { "${it + 2}" }) { pen = it + 2f }
-        title("السرعة")
-        speedChips = Speed.entries.map { s -> button(s.label) { speed = s; mark(); refresh() } }
-        row(*speedChips.toTypedArray())
-        mark()
-        add(button("ابدأ الرسم", "#5468FF") { begin() }.apply { textSize = 18f }, top = 20)
-        serviceRow = button("") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        add(serviceRow)
-        add(button("⚙️ الإعدادات ومفتاح API") { settings() })
+        ))
+        sections = (listOf("⭐ رسماتي") + Library.GROUPS).mapIndexed { i, t -> chip(t) { browse(i) } }
+        addView(strip(sections))
+        this@MainActivity.hint = TextView(context).apply { textSize = 13f; setTextColor(Color.parseColor("#C9D0E4")); layoutParams = spaced(8) }
+        addView(this@MainActivity.hint)
+        addView(GridView(context).apply {
+            numColumns = GridView.AUTO_FIT; columnWidth = dp(96); verticalSpacing = dp(8); horizontalSpacing = dp(8)
+            adapter = tiles; isVerticalScrollBarEnabled = false; selector = android.graphics.drawable.ColorDrawable(0)
+            setOnItemClickListener { _, _, i, _ -> tiles.getItem(i).open() }
+            setOnItemLongClickListener { _, _, i, _ -> tiles.getItem(i).hold?.invoke(); tiles.getItem(i).hold != null }
+        }, spaced(8, 0, 1f))
+    }
 
-        return ScrollView(this).apply {
-            isFillViewport = true
-            addView(box)
-            setOnApplyWindowInsetsListener { v, insets ->
-                if (Build.VERSION.SDK_INT >= 30) {
-                    val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
-                    v.setPadding(i.left, i.top, i.right, i.bottom)
-                }
-                insets
+    private fun tuning(): View = ScrollView(this).apply {
+        isVerticalScrollBarEnabled = false
+        addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            preview = PreviewView(context).apply { background = card("#FFFFFF"); clipToOutline = true; contentDescription = "معاينة الرسمة"; setOnClickListener { play() } }
+            addView(preview, spaced(4, dp(320)))
+            status = TextView(context).apply { textSize = 14f; gravity = Gravity.CENTER; setTextColor(Color.WHITE) }
+            addView(status, spaced(8))
+            addView(line(
+                button("▶ شوف الرسم") { preview.play() },
+                button("✂️ قص") { crop() },
+                button("↻ تدوير") { turn(Matrix().apply { postRotate(90f) }) },
+                button("⇄ عكس") { turn(Matrix().apply { postScale(-1f, 1f) }) },
+            ))
+            cutChip = button("🧍 شيل الخلفية") { look = look.copy(cut = !look.cut); refresh() }
+            faceChip = button("🙂 ركّز على الوجه") { look = look.copy(face = !look.face); refresh() }
+            addView(line(cutChip, faceChip, button("↺ الأصل") { original?.let { look = look.copy(cut = false); change(it) } }))
+            addView(heading("أسلوب الرسم"))
+            styleChips = STYLES.mapIndexed { i, t -> chip(t) { look = look.copy(style = Style.entries[i]); refresh() } }
+            addView(strip(styleChips))
+            val label = heading("")
+            fun show(v: Int) { label.text = "التفاصيل: $v%" }
+            show(60)
+            addView(label)
+            detailBar = slider(100, 60) { look = look.copy(detail = it / 100f); show(it) }
+            addView(detailBar)
+            addView(button("التالي ←", BLUE) { step(2) }.apply { textSize = 17f }, spaced(16))
+        })
+    }
+
+    private fun drawing(): View = ScrollView(this).apply {
+        isVerticalScrollBarEnabled = false
+        addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            summary = TextView(context).apply { textSize = 15f; gravity = Gravity.CENTER; setTextColor(Color.WHITE); setPadding(dp(12), dp(16), dp(12), dp(16)); background = card(DARK) }
+            addView(summary, spaced(6))
+            serviceRow = button("") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            addView(serviceRow, spaced(10))
+            addView(heading("السرعة"))
+            speedChips = Speed.entries.map { s -> button(s.label) { speed = s; markDrawing(); refresh() } }
+            addView(line(*speedChips.toTypedArray()))
+            addView(heading("قلم اللعبة"))
+            val width = heading("السماكة: 6 بكسل")
+            penChips = listOf(
+                button("🎯 يقيسه Xry وحده") { pen = 0f; markDrawing(); refresh() },
+                button("أحدده بيدي") { if (pen == 0f) pen = 6f; markDrawing(); refresh() },
+            )
+            addView(line(*penChips.toTypedArray()))
+            penBar = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(width)
+                addView(slider(38, 4) { pen = it + 2f; width.text = "السماكة: ${it + 2} بكسل" })
             }
+            addView(penBar)
+            addView(button("🖌 ابدأ الرسم", BLUE) { begin() }.apply { textSize = 18f }, spaced(20))
+            addView(TextView(context).apply {
+                text = "افتح لعبة الرسم أول، ثم ارجع هنا واضغط «ابدأ الرسم»: أرجّعك للعبة وتحط المربع فوق الورقة.\n\nأول مرة بكل لعبة، اضغط «علّمني اللعبة»: تدلني على القلم والأحجام والسطل والتراجع، وأحفظهم."
+                textSize = 13f; setTextColor(Color.parseColor(GREY))
+            }, spaced(16))
+        })
+    }
+
+    /** Feeds the grid. Thumbnails are made in the background and kept while memory allows. */
+    private inner class Tiles : BaseAdapter() {
+        private var items = emptyList<Tile>()
+        private val cache = LruCache<String, Bitmap>(150)
+
+        fun set(list: List<Tile>) { items = list; notifyDataSetChanged() }
+        override fun getCount() = items.size
+        override fun getItem(i: Int) = items[i]
+        override fun getItemId(i: Int) = i.toLong()
+
+        override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+            val cell = old as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; background = card("#FFFFFF"); clipToOutline = true
+                addView(ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setPadding(dp(4), dp(4), dp(4), 0) }, LinearLayout.LayoutParams(-1, dp(84)))
+                addView(TextView(context).apply { textSize = 11f; gravity = Gravity.CENTER; isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END; setTextColor(Color.parseColor("#1C2233")); setPadding(dp(4), 0, dp(4), dp(5)) }, LinearLayout.LayoutParams(-1, -2))
+            }
+            val item = items[i]
+            val image = cell.getChildAt(0) as ImageView
+            (cell.getChildAt(1) as TextView).text = item.label
+            cell.contentDescription = item.label
+            image.tag = item.key
+            image.setImageBitmap(null)
+            val ready = cache[item.key]
+            if (ready != null) image.setImageBitmap(ready)
+            else if (item.key == "google") image.setImageResource(android.R.drawable.ic_menu_search)
+            else loader.execute {
+                // Skipped when the cell was scrolled away meanwhile.
+                if (image.tag != item.key) return@execute
+                val b = try { item.thumb() } catch (e: UserError) { null } ?: return@execute
+                cache.put(item.key, b)
+                runOnUiThread { if (image.tag == item.key) image.setImageBitmap(b) }
+            }
+            return cell
         }
     }
 
-    private fun mark() {
-        fun set(chips: List<TextView>, chosen: Int) = chips.forEachIndexed { i, c -> c.background = card(if (i == chosen) "#5468FF" else "#1C2233") }
-        set(styleChips, style.ordinal); set(speedChips, speed.ordinal)
-    }
-
     private companion object {
-        const val READY = "اختر صورة، أو قل شنو أرسم"
         const val WORK_SIZE = 720
+        const val BLUE = "#5468FF"
+        const val DARK = "#1C2233"
+        const val GREY = "#A9B1C6"
+        val STYLES = listOf("✏️ خطوط", "🖋 تظليل واقعي", "🎨 ألوان", "🗯 مانغا", "✍️ رصاص", "⚫ تنقيط", "🌀 خط واحد")
     }
 }
