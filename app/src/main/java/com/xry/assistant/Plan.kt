@@ -9,7 +9,7 @@ import kotlin.math.sqrt
 
 /** [error] is how far, in pixels, a sampled curve may stray; [spacing] caps the distance between touch points. */
 enum class Speed(val label: String, val error: Float, val spacing: Float, val gapMs: Long) {
-    FAST("سريع", 1.2f, 80f, 16), BALANCED("متوازن", 0.5f, 60f, 30), PRECISE("دقيق", 0.2f, 26f, 50)
+    FAST("سريع", 1.2f, 40f, 16), BALANCED("متوازن", 0.5f, 30f, 30), PRECISE("دقيق", 0.2f, 16f, 50)
 }
 
 /** Strokes sent to the system together, played one after another. */
