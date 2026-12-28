@@ -1,5 +1,6 @@
 package com.xry.assistant
 
+import java.util.stream.IntStream
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -50,8 +51,9 @@ class Stroke(val points: FloatArray, val color: Int = -1, val fill: Fill? = null
  * DOTS: blue-noise stippling. ONE_LINE: a single spiral that swings with the darkness.
  *
  * Pure Kotlin, so it runs in unit tests. [detail] is 0..1; [pen] is the brush width in the pixels of [image].
+ * [checkpoint] runs now and then and may throw to abandon the drawing.
  */
-class Artist(private val image: Pixels, private val detail: Float, private val pen: Float) {
+class Artist(private val image: Pixels, private val detail: Float, private val pen: Float, private val checkpoint: () -> Unit = {}) {
     private val w = image.w
     private val h = image.h
     private val gray = stretch(FloatArray(w * h) { luma(image.rgb[it]) })
@@ -65,6 +67,12 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         Style.PENCIL -> lines(detail * 0.7f) + pencil()
         Style.DOTS -> dots(2500 + (4000 * detail).toInt()).map { (x, y) -> Stroke(floatArrayOf(x, y, x + 0.5f, y + 0.5f)) }
         Style.ONE_LINE -> oneLine()
+    }
+
+    /** Works on every row, using all the processor's cores. [work] may only write to its own row. */
+    private fun eachRow(work: (Int) -> Unit) {
+        checkpoint()
+        IntStream.range(0, h).parallel().forEach { work(it) }
     }
 
     // ---- Outlines ----
@@ -110,16 +118,16 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         for (i in -reach..reach) { a += gauss(i.toFloat(), sigma); b += gauss(i.toFloat(), wide) }
         for (i in -reach..reach) kernel[i + reach] = gauss(i.toFloat(), sigma) / a - gauss(i.toFloat(), wide) / b
         val across = FloatArray(w * h)
-        for (y in 0 until h) for (x in 0 until w) {
+        eachRow { y -> for (x in 0 until w) {
             val i = y * w + x
             var sum = 0f
             for (t in -reach..reach) sum += kernel[t + reach] * sample(src, x - ty[i] * t, y + tx[i] * t)
             across[i] = sum
-        }
+        } }
         val steps = 8
         val weights = FloatArray(steps + 1) { gauss(it.toFloat(), 3.2f) }
         val out = FloatArray(w * h)
-        for (y in 0 until h) for (x in 0 until w) {
+        eachRow { y -> for (x in 0 until w) {
             var sum = across[y * w + x] * weights[0]
             var total = weights[0]
             for (dir in intArrayOf(1, -1)) {
@@ -135,7 +143,7 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
                 }
             }
             out[y * w + x] = sum / total
-        }
+        } }
         return out
     }
 
@@ -446,6 +454,7 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         val rank = IntArray(colors.size) { order.indexOf(it) }
         val result = mutableListOf<Stroke>()
         for ((turn, c) in order.withIndex()) {
+            checkpoint()
             if (bucket) result += pour(index, c)
             // Run straight across details that a later colour will cover, instead of lifting the brush.
             else result += rows(c, { index[it] == c }, { rank[index[it]] > turn })
@@ -532,9 +541,8 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
 
     private fun majority(src: IntArray, colors: Int, r: Int): IntArray {
         val out = IntArray(src.size)
-        val votes = IntArray(colors)
-        for (y in 0 until h) {
-            votes.fill(0)
+        eachRow { y ->
+            val votes = IntArray(colors)
             val y0 = max(0, y - r); val y1 = min(h - 1, y + r)
             for (x in 0..min(r, w - 1)) for (v in y0..y1) votes[src[v * w + x]]++
             for (x in 0 until w) {
@@ -618,10 +626,11 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         }
         xx = blur(xx, sigma); yy = blur(yy, sigma); xy = blur(xy, sigma)
         val tx = FloatArray(w * h); val ty = FloatArray(w * h)
-        for (i in tx.indices) {
-            val angle = 0.5f * atan2(2 * (xy[i] + bias), xx[i] - yy[i]) + (PI / 2).toFloat()
+        val (a, b, c) = Triple(xx, yy, xy)
+        eachRow { y -> for (i in y * w until (y + 1) * w) {
+            val angle = 0.5f * atan2(2 * (c[i] + bias), a[i] - b[i]) + (PI / 2).toFloat()
             tx[i] = cos(angle); ty[i] = sin(angle)
-        }
+        } }
         return tx to ty
     }
 
@@ -641,16 +650,16 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         val total = k.sum()
         for (i in k.indices) k[i] /= total
         val mid = FloatArray(src.size); val out = FloatArray(src.size)
-        for (y in 0 until h) for (x in 0 until w) {
+        eachRow { y -> for (x in 0 until w) {
             var s = 0f
             for (i in -r..r) s += k[i + r] * src[y * w + (x + i).coerceIn(0, w - 1)]
             mid[y * w + x] = s
-        }
-        for (y in 0 until h) for (i in -r..r) {
+        } }
+        eachRow { y -> for (i in -r..r) {
             val from = (y + i).coerceIn(0, h - 1) * w
             val g = k[i + r]
             for (x in 0 until w) out[y * w + x] += g * mid[from + x]
-        }
+        } }
         return out
     }
 

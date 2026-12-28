@@ -35,7 +35,10 @@ class Gallery(context: Context) {
         File(dir, "$id.json").writeText(
             JSONObject().put("title", title).put("style", look.style.name).put("detail", look.detail.toDouble()).put("cut", look.cut).put("face", look.face).toString()
         )
-        list().drop(MOST).forEach { delete(it.id) }
+        // Drawing the same picture again replaces its earlier entry.
+        val new = File(dir, "$id.png")
+        val same = list().filter { it.id != id && it.title == title }.filter { val f = File(dir, "${it.id}.png"); f.length() == new.length() && f.readBytes().contentEquals(new.readBytes()) }
+        (same + list().drop(MOST)).forEach { delete(it.id) }
     }
 
     fun delete(id: String) = listOf("json", "png", "jpg").forEach { File(dir, "$id.$it").delete() }

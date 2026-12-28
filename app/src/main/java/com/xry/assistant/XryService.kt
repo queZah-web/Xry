@@ -400,6 +400,7 @@ class XryService : AccessibilityService(), Stage {
         view.setOnClickListener { startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         overlay.addView(view, p)
         bubble = view
+        if (MainActivity.visible) view.visibility = View.GONE
     }
 
     /** The movable, resizable preview of the drawing. */

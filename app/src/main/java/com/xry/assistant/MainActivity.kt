@@ -40,6 +40,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 
 /** The studio, in three steps: choose a picture, tune the drawing, then draw it in another app. */
@@ -108,8 +109,8 @@ class MainActivity : Activity() {
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
-    override fun onResume() { super.onResume(); markDrawing(); XryService.instance?.inStudio(true) }
-    override fun onPause() { listener.cancel(); XryService.instance?.inStudio(false); super.onPause() }
+    override fun onResume() { super.onResume(); visible = true; markDrawing(); XryService.instance?.inStudio(true) }
+    override fun onPause() { visible = false; listener.cancel(); XryService.instance?.inStudio(false); super.onPause() }
     override fun onDestroy() { listener.destroy(); worker.shutdownNow(); loader.shutdownNow(); searcher.shutdownNow(); super.onDestroy() }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, granted: IntArray) {
@@ -238,7 +239,7 @@ class MainActivity : Activity() {
         ornaments = Lettering.ORNAMENTS.mapIndexed { i, n -> chip(n) { ornament = i; mark(ornaments, i); draw() } }
         mark(fonts, font); mark(ornaments, ornament)
         box.addView(strip(fonts)); box.addView(strip(ornaments))
-        box.addView(shown, LinearLayout.LayoutParams(-1, dp(280)))
+        box.addView(shown, LinearLayout.LayoutParams(-1, dp(280)).apply { topMargin = dp(12) })
         text.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = draw()
@@ -344,8 +345,10 @@ class MainActivity : Activity() {
             }
             val scale = resources.displayMetrics.widthPixels * 0.8f / pixels.w
             val brush = ((if (hand > 0) hand else prefs.pen) / scale).coerceAtLeast(0.8f)
-            val strokes = Artist(pixels, want.detail, brush).draw(want.style, Artist.PREVIEW_PALETTE)
-            if (id != previewId) return@background
+            // A newer choice makes this preview pointless, so it stops midway.
+            val strokes = try {
+                Artist(pixels, want.detail, brush) { if (id != previewId) throw CancellationException() }.draw(want.style, Artist.PREVIEW_PALETTE)
+            } catch (e: CancellationException) { return@background }
             val bitmap = PreviewView.render(pixels.w, pixels.h, strokes, brush)
             val time = Plan(strokes.map { it.placed(scale, 0f, 0f) }, sp, 16).millis
             runOnUiThread {
@@ -364,10 +367,11 @@ class MainActivity : Activity() {
 
     private fun begin() {
         val ready = job; val service = XryService.instance; val source = picture
+        fun say(text: String) = android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
         when {
-            source == null -> summary.text = "اختر صورة أول"
-            ready == null -> summary.text = "انتظر المعاينة تخلص"
-            service == null -> summary.text = "فعّل Xry من «إمكانية الوصول» أول"
+            source == null -> say("اختر صورة أول")
+            ready == null -> say("انتظر المعاينة تخلص")
+            service == null -> say("فعّل Xry من «إمكانية الوصول» أول")
             else -> {
                 val name = title; val saved = look
                 worker.execute { try { gallery.save(name, saved, source, ready.preview) } catch (e: java.io.IOException) { Log.w("Xry", "Could not save the drawing", e) } }
@@ -628,11 +632,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private companion object {
-        const val WORK_SIZE = 720
-        const val BLUE = "#5468FF"
-        const val DARK = "#1C2233"
-        const val GREY = "#A9B1C6"
-        val STYLES = listOf("✏️ خطوط", "🖋 تظليل واقعي", "🎨 ألوان", "🗯 مانغا", "✍️ رصاص", "⚫ تنقيط", "🌀 خط واحد")
+    companion object {
+        /** Whether the studio is on screen, where the floating button would be in the way. */
+        var visible = false
+            private set
+
+        private const val WORK_SIZE = 720
+        private const val BLUE = "#5468FF"
+        private const val DARK = "#1C2233"
+        private const val GREY = "#A9B1C6"
+        private val STYLES = listOf("✏️ خطوط", "🖋 تظليل واقعي", "🎨 ألوان", "🗯 مانغا", "✍️ رصاص", "⚫ تنقيط", "🌀 خط واحد")
     }
 }

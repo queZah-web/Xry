@@ -88,6 +88,11 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
         var ink: Ink? = null
         if (measure && blank != null) {
             ink = probe(strokes)
+            if (ink != null && game.sizes.isEmpty() && ink.width > ideal() * 2) {
+                hold("القلم سميك (${"%.0f".format(ink.width)} بكسل) والتفاصيل راح تضيع. الأحسن: اضغط تراجع باللعبة، صغّر القلم إلى ${"%.0f".format(ideal())} تقريبًا، ثم إكمال")
+                // Measured on another line, because this one may still be there under the thinner brush.
+                ink = probe(strokes, 1) ?: ink
+            }
             if (ink != null) {
                 prefs.pen = ink.width
                 if (abs(ink.width / width - 1) > 0.12f) strokes = plan(ink.width, paper)
@@ -118,11 +123,11 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
     // ---- Measuring the brush ----
 
     /** Draws a piece of the drawing itself, so the measurement leaves no stray mark. Null when the user chose to go on without it. */
-    private fun probe(strokes: List<Stroke>): Ink? {
+    private fun probe(strokes: List<Stroke>, turn: Int = 0): Ink? {
         val lines = strokes.filter { it.fill == null }
         val dot = job.style == Style.DOTS || job.style == Style.ONE_LINE
-        val stroke = if (dot) lines[0] else lines.filter { it.color == lines.last().color }.maxBy { it.length }
-        val path = if (dot) stroke.points.let { floatArrayOf(it[0], it[1], it[0] + 0.5f, it[1] + 0.5f) } else piece(stroke, 140f)
+        val stroke = if (dot) lines[min(turn, lines.lastIndex)] else lines.filter { it.color == lines.last().color }.sortedByDescending { it.length }.let { it[min(turn, it.lastIndex)] }
+        val path = if (dot) stroke.points.let { p -> val i = if (lines.size > 1) 0 else min(p.size - 2, turn * p.size / 4 * 2); floatArrayOf(p[i], p[i + 1], p[i] + 0.5f, p[i + 1] + 0.5f) } else piece(stroke, 140f)
         val area = Rect(rect.right, rect.bottom, rect.left, rect.top)
         for (i in path.indices step 2) { area.left = min(area.left, path[i].toInt()); area.right = max(area.right, path[i].toInt()); area.top = min(area.top, path[i + 1].toInt()); area.bottom = max(area.bottom, path[i + 1].toInt()) }
         area.inset(-REACH, -REACH)
