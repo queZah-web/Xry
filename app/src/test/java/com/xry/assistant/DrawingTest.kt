@@ -43,6 +43,12 @@ class DrawingTest {
         }
     }
 
+    @Test fun tightCurvesAreDrawnSlower() {
+        fun arc(r: Float) = Stroke(FloatArray(200) { i -> val t = i / 2 * (100 / r / 99); if (i % 2 == 0) r * kotlin.math.cos(t) else r * kotlin.math.sin(t) })
+        fun millis(s: Stroke) = Plan(listOf(s), Speed.BALANCED, 16).batches.single().millis
+        assertTrue(millis(arc(8f)) > 2 * millis(arc(200f)))
+    }
+
     @Test fun understandsRequests() {
         assertEquals("أسد", Request.subject("ارسم لي أسد."))
         assertEquals("قطة", Request.subject("ارسملي بزونة"))
