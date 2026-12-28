@@ -1,0 +1,52 @@
+package com.xry.assistant
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+import kotlin.math.hypot
+
+class DrawingTest {
+    private fun picture(w: Int = 200, h: Int = 200, rgb: (Int, Int) -> Int) = Pixels(w, h, IntArray(w * h) { rgb(it % w, it / w) })
+    private fun List<Stroke>.points() = flatMap { s -> (s.points.indices step 2).map { s.points[it] to s.points[it + 1] } }
+
+    @Test fun outlinesFollowTheShape() {
+        val disc = picture { x, y -> if (hypot(x - 100f, y - 100f) < 60) 0x202020 else 0xFFFFFF }
+        val strokes = Artist(disc, 0.6f, 3f).draw(Style.LINES)
+        assertTrue(strokes.points().all { (x, y) -> abs(hypot(x - 100, y - 100) - 60) < 4 })
+        assertTrue(strokes.sumOf { it.length.toDouble() } > 300)
+    }
+
+    @Test fun darkerAreasGetMoreInk() {
+        val halves = picture { x, y -> if (y < 20) 0xFFFFFF else if (x < 100) 0x303030 else 0xB0B0B0 }
+        val p = Artist(halves, 0.5f, 2f).draw(Style.SHADED).points()
+        assertTrue(p.count { it.first < 90 } > 2 * p.count { it.first > 110 })
+    }
+
+    @Test fun fillsStayInsideTheirArea() {
+        val square = picture { x, y -> if (x in 50..149 && y in 50..149) 0xE01010 else 0xFFFFFF }
+        val red = Artist(square, 0.5f, 4f).draw(Style.COLOR, intArrayOf(0x000000, 0xFF0000)).filter { it.color == 1 }
+        assertTrue(red.size >= 25)
+        assertTrue(red.points().all { (x, y) -> x in 49f..151f && y in 49f..151f })
+    }
+
+    @Test fun blankPictureDrawsNothing() =
+        Style.entries.forEach { assertEquals(0, Artist(picture { _, _ -> 0xFFFFFF }, 1f, 3f).draw(it, intArrayOf(0)).size) }
+
+    @Test fun plansRespectSystemLimits() {
+        val strokes = List(100) { Stroke(floatArrayOf(0f, it.toFloat(), 300f, it.toFloat()), it / 50) }
+        val batches = Plan(strokes, Speed.FAST, 16).batches
+        assertEquals(strokes, batches.flatMap { it.strokes })
+        for (b in batches) {
+            assertTrue(b.strokes.size <= 20 && b.strokes.all { it.color == b.color })
+            for (i in 1 until b.strokes.size) assertTrue(b.starts[i] > b.starts[i - 1] + b.durations[i - 1])
+        }
+    }
+
+    @Test fun understandsRequests() {
+        assertEquals("أسد", Request.subject("ارسم لي أسد."))
+        assertEquals("قطة", Request.subject("ارسملي بزونة"))
+        assertEquals("برج إيفل", Request.subject("ممكن ارسم صورة برج إيفل"))
+        assertEquals("سيارة", Request.subject("سيارة"))
+    }
+}
