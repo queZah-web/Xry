@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private lateinit var listener: Listener
     private lateinit var steps: List<TextView>
     private lateinit var pages: List<View>
+    private var page = 0
 
     // Step 1
     private lateinit var input: EditText
@@ -69,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var styleChips: List<TextView>
     private lateinit var detailBar: SeekBar
+    private lateinit var showDetail: (Int) -> Unit
     private lateinit var cutChip: TextView
     private lateinit var faceChip: TextView
     private var title = ""
@@ -106,19 +108,29 @@ class MainActivity : Activity() {
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
-    override fun onResume() { super.onResume(); markDrawing() }
-    override fun onPause() { listener.cancel(); super.onPause() }
+    override fun onResume() { super.onResume(); markDrawing(); XryService.instance?.inStudio(true) }
+    override fun onPause() { listener.cancel(); XryService.instance?.inStudio(false); super.onPause() }
     override fun onDestroy() { listener.destroy(); worker.shutdownNow(); loader.shutdownNow(); searcher.shutdownNow(); super.onDestroy() }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, granted: IntArray) {
         if (granted.firstOrNull() == PackageManager.PERMISSION_GRANTED) listen()
     }
 
+    /** Back returns to the previous step. Android 13 and later use [backCallback] instead. */
     @Deprecated("Deprecated in Java")
+    @android.annotation.SuppressLint("GestureBackNavigation")
     override fun onBackPressed() {
-        val now = pages.indexOfFirst { it.visibility == View.VISIBLE }
         @Suppress("DEPRECATION")
-        if (now > 0) step(now - 1) else super.onBackPressed()
+        if (page > 0) step(page - 1) else super.onBackPressed()
+    }
+
+    private val backCallback by lazy { if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { step(page - 1) } else null }
+
+    /** Only registered past the first step, so that back leaves the app from there. */
+    private fun watchBack(on: Boolean) {
+        if (Build.VERSION.SDK_INT < 33) return
+        onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback!!)
+        if (on) onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback!!)
     }
 
     private fun receive(intent: Intent) {
@@ -247,7 +259,7 @@ class MainActivity : Activity() {
 
     private fun accept(name: String, wanted: Look, b: Bitmap) {
         title = name; original = b; look = wanted
-        detailBar.progress = (look.detail * 100).toInt()
+        showDetail((look.detail * 100).toInt())
         change(b)
         step(1)
     }
@@ -431,6 +443,8 @@ class MainActivity : Activity() {
 
     private fun step(index: Int) {
         if (index > 0 && picture == null) { hint.text = "اختر صورة أول"; return }
+        page = index
+        watchBack(index > 0)
         pages.forEachIndexed { i, p -> p.visibility = if (i == index) View.VISIBLE else View.GONE }
         steps.forEachIndexed { i, s ->
             s.background = card(if (i == index) BLUE else DARK, 24)
@@ -526,7 +540,7 @@ class MainActivity : Activity() {
             status = TextView(context).apply { textSize = 14f; gravity = Gravity.CENTER; setTextColor(Color.WHITE) }
             addView(status, spaced(8))
             addView(line(
-                button("▶ شوف الرسم") { preview.play() },
+                button("▶ شغّل") { preview.play() },
                 button("✂️ قص") { crop() },
                 button("↻ تدوير") { turn(Matrix().apply { postRotate(90f) }) },
                 button("⇄ عكس") { turn(Matrix().apply { postScale(-1f, 1f) }) },
@@ -538,10 +552,9 @@ class MainActivity : Activity() {
             styleChips = STYLES.mapIndexed { i, t -> chip(t) { look = look.copy(style = Style.entries[i]); refresh() } }
             addView(strip(styleChips))
             val label = heading("")
-            fun show(v: Int) { label.text = "التفاصيل: $v%" }
-            show(60)
+            showDetail = { label.text = "التفاصيل: $it%"; detailBar.progress = it }
             addView(label)
-            detailBar = slider(100, 60) { look = look.copy(detail = it / 100f); show(it) }
+            detailBar = slider(100, 60) { look = look.copy(detail = it / 100f); showDetail(it) }
             addView(detailBar)
             addView(button("التالي ←", BLUE) { step(2) }.apply { textSize = 17f }, spaced(16))
         })

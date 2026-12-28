@@ -84,13 +84,19 @@ class XryService : AccessibilityService(), Stage {
         if (session != null || frame != null || picker != null) finish("تغيّر اتجاه الشاشة، ابدأ من جديد")
     }
 
+    /** The button is in the way inside the studio itself. */
+    fun inStudio(yes: Boolean) { if (session == null && frame == null) bubble?.visibility = if (yes) View.GONE else View.VISIBLE }
+
     // ---- Placing the drawing ----
 
-    fun place(job: Job) {
+    /** Shows the drawing over the app in front. That app may still be opening, so it is given a moment to appear. */
+    fun place(job: Job, tries: Int = 12) {
+        val front = rootInActiveWindow?.packageName?.toString()
+        if ((front == null || front == packageName) && tries > 0) { main.postDelayed({ place(job, tries - 1) }, 250); return }
         finish(null)
         bubble?.visibility = View.GONE
         val (sw, sh) = screen()
-        app = rootInActiveWindow?.packageName?.toString()
+        app = front?.takeIf { it != packageName }
         gameId = "$app@${sw}x$sh"
         val ratio = job.image.h.toFloat() / job.image.w
         val saved = prefs.game(gameId).frame

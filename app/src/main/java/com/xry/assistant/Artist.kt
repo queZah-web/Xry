@@ -506,9 +506,11 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
             val x = seed % w + 0.5f; val y = seed / w + 0.5f
             taps += Stroke(floatArrayOf(x, y, x, y), c, Fill(n.toFloat(), rows(c, { part[it] }, { false })))
         }
+        // Buckets stop at the soft inner edge of the walls and leave a pale hairline, which one more pass covers.
+        val inner = contours(BooleanArray(w * h) { poured[it] && depth[it] > pen * 0.95f }).map { Stroke(it, c) }
         // The walls already cover half a brush on either side of the poured cores.
         val far = depths { !poured[it] }
-        return walls + rows(c, { index[it] == c && far[it] > pen / 2 + 0.5f }, { false }) + taps
+        return walls + rows(c, { index[it] == c && far[it] > pen / 2 + 0.5f }, { false }) + taps + inner
     }
 
     /** Repaints connected areas smaller than [least] pixels with the colour most common around them. */
@@ -589,13 +591,14 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
                 dir = intArrayOf(dir + 1 and 3, dir, dir + 3 and 3).first { edge(x, y, it) }
             } while (x != sx || y != sy || dir != 0)
             val n = px.size
-            // Averaging neighbours turns the staircase into a smooth curve that stays connected.
-            val out = FloatArray(2 * n + 2)
-            for (i in 0..n) {
-                var ax = 0; var ay = 0
-                for (k in -2..2) { val j = Math.floorMod(i + k, n); ax += px[j]; ay += py[j] }
-                out[2 * i] = ax / 5f; out[2 * i + 1] = ay / 5f
+            // Averaging neighbours twice turns the staircase into a smooth curve that stays connected and quick to draw.
+            var loop = FloatArray(2 * n) { if (it and 1 == 0) px[it / 2].toFloat() else py[it / 2].toFloat() }
+            val reach = if (n > 40) 3 else 2
+            repeat(2) {
+                val from = loop
+                loop = FloatArray(2 * n) { i -> var sum = 0f; for (k in -reach..reach) sum += from[Math.floorMod(i + 2 * k, 2 * n)]; sum / (2 * reach + 1) }
             }
+            val out = loop + floatArrayOf(loop[0], loop[1])
             result += out
         }
         return result

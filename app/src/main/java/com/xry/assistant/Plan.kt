@@ -81,7 +81,7 @@ class Plan(source: List<Stroke>, private val speed: Speed, private val sampleMs:
         private const val MAX_BATCH_MS = 1500L
         private const val DISPATCH_MS = 20L
         const val COLOR_MS = 500L
-        const val FILL_MS = 700L
+        const val FILL_MS = 350L
         private const val LONGEST_MS = 10_000L
     }
 }

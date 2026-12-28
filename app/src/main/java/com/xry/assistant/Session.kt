@@ -131,17 +131,37 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
                 if (stroke.color >= 0) pick(stroke.color)
                 val before = shot(area) ?: return null
                 if (perform(listOf(Stroke(path)), 0) >= 0) { hold(null); return@repeat }
-                nap(250)
-                val after = shot(area) ?: return null
-                // Screenshots are cropped at the screen's edge, so the path is measured in the crop's coordinates.
-                val local = FloatArray(path.size) { path[it] - if (it and 1 == 0) max(0, area.left) else max(0, area.top) }
-                val ink = Screen.ink(before, after, local)
-                if (ink != null && ink.width in 0.7f..160f) return ink
+                measure(before, area, path)?.let { return it }
             }
             // Drawing on would waste minutes when the pen is not selected or the frame is off the canvas.
             hold("القلم ما ترك أثر واضح. تأكد أن القلم مختار ولونه يبين على الورقة، ثم اضغط إكمال")
             if (skipProbe) return null
         }
+    }
+
+    /** The brush that drew [path] since [before], in screen coordinates. A slow app gets a few seconds to show it. */
+    private fun measure(before: Pixels, area: Rect, path: FloatArray): Ink? {
+        // Screenshots are cropped at the screen's edge, so the path is measured in the crop's coordinates.
+        val local = FloatArray(path.size) { path[it] - if (it and 1 == 0) max(0, area.left) else max(0, area.top) }
+        repeat(4) {
+            val after = settled(area) ?: return null
+            val ink = Screen.ink(before, after, local)
+            if (ink != null && ink.width in 0.7f..160f) return ink
+        }
+        return null
+    }
+
+    /** A shot taken once the area has stopped changing. */
+    private fun settled(area: Rect): Pixels? {
+        nap(200)
+        var last = shot(area) ?: return null
+        repeat(6) {
+            nap(150)
+            val now = shot(area) ?: return null
+            if (now.rgb.size == last.rgb.size && now.rgb.indices.count { Screen.gap(now.rgb[it], last.rgb[it]) > 12 } <= now.rgb.size / 2000) return now
+            last = now
+        }
+        return last
     }
 
     @Volatile private var skipProbe = false
@@ -199,15 +219,20 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
         val before = shot(margin) ?: return false
         select(Tool.BUCKET)
         for (b in group) tap(Spot(b.strokes[0].points[0], b.strokes[0].points[1]))
-        nap(400)
-        fun changed(): Int { val now = shot(margin) ?: return -1; return now.rgb.indices.count { Screen.gap(now.rgb[it], before.rgb[it]) > 12 } }
+        fun changed(): Int { val now = settled(margin) ?: return -1; return now.rgb.indices.count { Screen.gap(now.rgb[it], before.rgb[it]) > 12 } }
         val expected = group.sumOf { it.fill!!.area.toDouble() }
-        val count = changed()
-        if (count > expected * 0.5 && count < expected * 1.25 + 400) return true
+        var count = 0
+        // Too little paint may only mean that the app is still busy pouring.
+        for (i in 1..5) {
+            count = changed()
+            if (count > expected * 0.5 && count < expected * 1.25 + 400) return true
+            if (count > expected) break
+        }
+        Log.i("Xry", "Bucket changed $count pixels instead of $expected")
         val undo = game.undo
         val clean = before.rgb.size / 400
         if (count > clean && undo != null) for (k in group) {
-            tap(undo); nap(300)
+            tap(undo)
             if (changed() in 0..clean) break
         }
         if (changed() !in 0..clean) hold("السطل انسكب خارج مكانه. اضغط تراجع باللعبة، ثم إكمال وأكمّل بالقلم")
@@ -222,8 +247,7 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
         var fixed = 0
         repeat(2) {
             stage.note("أفحص الرسمة وأصلّح الناقص…")
-            nap(400)
-            val now = shot(rect) ?: return fixed
+            val now = settled(rect) ?: return fixed
             if (now.w != blank.w || now.h != blank.h) return fixed
             val missing = Screen.missing(local, width, now.w, now.h, { if (it.color >= 0) palette[it.color] else ink!! }, { x, y -> now.rgb[y * now.w + x] }, { x, y -> blank.rgb[y * now.w + x] })
             // So much missing means the page moved or the brush is see-through; drawing again would only add mess.
@@ -252,10 +276,8 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
             val path = floatArrayOf(rect.left + rect.width() * 0.4f, y, rect.left + rect.width() * 0.6f, y)
             val before = shot(rect) ?: return result
             perform(listOf(Stroke(path)), 0)
-            nap(300)
-            val after = shot(rect) ?: return result
-            val ink = Screen.ink(before, after, FloatArray(4) { path[it] - if (it and 1 == 0) max(0, rect.left) else max(0, rect.top) })
-            if (ink != null && ink.width in 0.7f..160f) result += Size(spot, ink.width)
+            val ink = measure(before, rect, path)
+            if (ink != null) result += Size(spot, ink.width)
             game.undo?.let { if (ink != null) { tap(it); nap(200) } }
         }
         return result.distinctBy { (it.width * 2).toInt() }
