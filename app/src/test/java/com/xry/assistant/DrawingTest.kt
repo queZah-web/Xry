@@ -39,6 +39,7 @@ class DrawingTest {
         assertEquals(strokes, batches.flatMap { it.strokes })
         for (b in batches) {
             assertTrue(b.strokes.size <= 20 && b.strokes.all { it.color == b.color })
+            assertTrue(b.durations.all { it % 16 == 0L })
             for (i in 1 until b.strokes.size) assertTrue(b.starts[i] > b.starts[i - 1] + b.durations[i - 1])
         }
     }

@@ -2,13 +2,14 @@ package com.xry.assistant
 
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sqrt
 
 /** [error] is how far, in pixels, a sampled curve may stray; [spacing] caps the distance between touch points. */
 enum class Speed(val label: String, val error: Float, val spacing: Float, val gapMs: Long) {
-    FAST("سريع", 1.2f, 110f, 16), BALANCED("متوازن", 0.5f, 60f, 30), PRECISE("دقيق", 0.2f, 26f, 50)
+    FAST("سريع", 1.2f, 80f, 16), BALANCED("متوازن", 0.5f, 60f, 30), PRECISE("دقيق", 0.2f, 26f, 50)
 }
 
 /** Strokes sent to the system together, played one after another. */
@@ -38,9 +39,11 @@ class Plan(strokes: List<Stroke>, private val speed: Speed, private val sampleMs
         batches.zipWithNext().count { (a, b) -> a.color != b.color } * COLOR_MS
 
     private fun duration(s: Stroke): Long {
-        // A chord of length c on radius r strays by c² / 8r.
-        val spacing = sqrt(8f * tightRadius(s.points) * speed.error).coerceIn(2.5f, speed.spacing)
-        return (max(3f, s.length / spacing + 1) * sampleMs).toLong().coerceAtMost(20_000)
+        // Android extrapolates a moving finger by up to half a sample, so on radius r the line strays by about c² / 3r.
+        val spacing = sqrt(3f * tightRadius(s.points) * speed.error).coerceIn(2.5f, speed.spacing)
+        // A whole number of samples puts the last one exactly on the end; otherwise extrapolation overshoots it.
+        val samples = ceil(s.length / spacing).toLong().coerceIn(3, 20_000 / sampleMs)
+        return samples * sampleMs
     }
 
     /** The finger moves at one speed along a stroke, so its tighter bends decide that speed, not the average one. */
