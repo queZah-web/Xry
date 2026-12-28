@@ -29,6 +29,7 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -44,7 +45,7 @@ import kotlin.math.abs
 class XryService : AccessibilityService() {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
-    private lateinit var windows: WindowManager
+    private lateinit var overlay: WindowManager
     private lateinit var brain: Brain
     private lateinit var listener: Listener
     private var bubble: View? = null
@@ -55,7 +56,7 @@ class XryService : AccessibilityService() {
     private val hidePanel = Runnable { closePanel() }
 
     override fun onServiceConnected() {
-        windows = getSystemService(WindowManager::class.java)
+        overlay = getSystemService(WindowManager::class.java)
         brain = Brain(this)
         listener = Listener(this, { text, final -> if (final) run(text) else show("🎤 $text") }, { toast(it) })
         addBubble()
@@ -73,7 +74,7 @@ class XryService : AccessibilityService() {
         tts?.shutdown()
         worker.shutdownNow()
         closePanel()
-        bubble?.let { windows.removeView(it) }
+        bubble?.let { overlay.removeView(it) }
         bubble = null
         super.onDestroy()
     }
@@ -143,11 +144,11 @@ class XryService : AccessibilityService() {
             }
             Action.TRANSLATE -> {
                 val text = step.arg.ifEmpty { screenText() }
-                show("أترجم…"); result("الترجمة", brain.translate(text, step.lang))
+                show("أترجم…$firstTime"); result("الترجمة", brain.translate(text, step.lang))
             }
             Action.TRANSLATE_IMAGE -> {
                 val image = captureScreen()
-                show("أترجم الصورة…"); result("ترجمة الصورة", brain.translateImage(image, step.lang))
+                show("أترجم الصورة…$firstTime"); result("ترجمة الصورة", brain.translateImage(image, step.lang))
             }
             Action.READ -> { speak(step.arg.ifEmpty { screenText() }); toast("أقرأ… قل «وقف» أو المس المايك للإيقاف") }
             Action.ASK -> { show("أفكر…"); result(step.arg, brain.answer(step.arg)) }
@@ -157,6 +158,7 @@ class XryService : AccessibilityService() {
         }
     }
 
+    private val firstTime get() = if (brain.hasKey) "" else "\nأول مرة تأخذ وقتًا لتنزيل ملف اللغة"
     private fun launch(intent: Intent) = startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     private fun global(action: Int) { dismiss(); if (!performGlobalAction(action)) throw UserError("الهاتف ما سمح بهذا الأمر") }
     private fun volume(direction: Int) = getSystemService(AudioManager::class.java)
@@ -234,8 +236,11 @@ class XryService : AccessibilityService() {
     private fun swipe(down: Boolean, millis: Long, done: ((Boolean) -> Unit)? = null) {
         val m = resources.displayMetrics
         val x = m.widthPixels * 0.5f
-        val low = m.heightPixels * 0.70f
-        val high = m.heightPixels * 0.35f
+        // Keep the drag above the keyboard when it is open.
+        val keyboard = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            ?.let { w -> Rect().also(w::getBoundsInScreen).top } ?: m.heightPixels
+        val low = minOf(m.heightPixels * 0.70f, keyboard - dp(24).toFloat())
+        val high = low / 2
         val path = Path().apply { moveTo(x, if (down) low else high); lineTo(x, if (down) high else low) }
         val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, millis)).build()
         val callback = object : GestureResultCallback() {
@@ -316,14 +321,14 @@ class XryService : AccessibilityService() {
                 MotionEvent.ACTION_DOWN -> { dx = p.x - e.rawX; dy = p.y - e.rawY; sx = e.rawX; sy = e.rawY; moved = false }
                 MotionEvent.ACTION_MOVE -> {
                     if (abs(e.rawX - sx) > slop || abs(e.rawY - sy) > slop) moved = true
-                    if (moved) { p.x = (e.rawX + dx).toInt(); p.y = (e.rawY + dy).toInt(); windows.updateViewLayout(v, p) }
+                    if (moved) { p.x = (e.rawX + dx).toInt(); p.y = (e.rawY + dy).toInt(); overlay.updateViewLayout(v, p) }
                 }
                 MotionEvent.ACTION_UP -> if (!moved) v.performClick()
             }
             true
         }
         view.setOnClickListener { onBubble() }
-        windows.addView(view, p)
+        overlay.addView(view, p)
         bubble = view
     }
 
@@ -340,7 +345,7 @@ class XryService : AccessibilityService() {
 
     private fun closePanel() {
         main.removeCallbacks(hidePanel)
-        panel?.let { windows.removeView(it) }
+        panel?.let { overlay.removeView(it) }
         panel = null
     }
 
@@ -376,7 +381,7 @@ class XryService : AccessibilityService() {
             box.addView(row)
         }
         val p = params(resources.displayMetrics.widthPixels - dp(24), -2).apply { gravity = Gravity.TOP; y = dp(48) }
-        windows.addView(box, p)
+        overlay.addView(box, p)
         panel = box
     }
 

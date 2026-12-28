@@ -2,6 +2,7 @@ package com.xry.assistant
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
 import android.util.Base64
 import com.anthropic.client.AnthropicClient
 import com.anthropic.client.okhttp.AnthropicOkHttpClient
@@ -23,8 +24,10 @@ import com.anthropic.models.beta.messages.MessageCreateParams
 import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.common.MlKitException
+import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
@@ -41,7 +44,7 @@ import java.util.concurrent.TimeoutException
 class UserError(message: String) : Exception(message)
 
 /** Text and image work: Claude when an API key is saved, on-device otherwise. Call from a background thread. */
-class Brain(context: Context) {
+class Brain(private val context: Context) {
     private val prefs = Prefs(context)
     private var client: Pair<String, AnthropicClient>? = null
 
@@ -172,11 +175,20 @@ class Brain(context: Context) {
             TranslatorOptions.Builder().setSourceLanguage(source).setTargetLanguage(target).build()
         )
         return try {
-            await(translator.downloadModelIfNeeded(), 180)
+            requireModels(source, target)
+            await(translator.downloadModelIfNeeded(), 90)
             text.lines().joinToString("\n") { if (it.isBlank()) "" else await(translator.translate(it), 30) }
         } finally {
             translator.close()
         }
+    }
+
+    /** ML Kit waits for a connection instead of failing, which would block every later command. */
+    private fun requireModels(vararg languages: String) {
+        val manager = RemoteModelManager.getInstance()
+        val ready = languages.all { await(manager.isModelDownloaded(TranslateRemoteModel.Builder(it).build()), 10) }
+        if (!ready && context.getSystemService(ConnectivityManager::class.java).activeNetwork == null)
+            throw UserError("أول ترجمة تحتاج إنترنت لتنزيل ملف اللغة")
     }
 
     private fun <T> await(task: Task<T>, seconds: Long): T = try {

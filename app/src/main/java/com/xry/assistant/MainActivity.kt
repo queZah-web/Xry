@@ -148,7 +148,7 @@ class MainActivity : Activity() {
             space(this)
         }
 
-        box.addView(TextView(this).apply { text = "Xry"; textSize = 32f; setTextColor(Color.WHITE) })
+        box.addView(TextView(this).apply { text = "Xry"; textSize = 32f; gravity = Gravity.CENTER; setTextColor(Color.WHITE) })
         box.addView(
             ImageView(this).apply {
                 setImageResource(R.drawable.ic_mic); contentDescription = "تكلم"

@@ -59,7 +59,7 @@ object Commands {
         if (raw.isEmpty()) return emptyList()
         // "open X then write Y": split only at an explicit "then" that is followed by a known command.
         for (i in 1 until raw.size - 1) {
-            if (normalize(raw[i]) in setOf("ثم", "وبعدين", "بعدين", "وبعدها")) {
+            if (normalize(raw[i]) in setOf("ثم", "وبعدين", "بعدين", "وبعدها", "then")) {
                 val first = one(raw.take(i))
                 val rest = parse(raw.drop(i + 1).joinToString(" "))
                 if (first.action != Action.UNKNOWN && rest.none { it.action == Action.UNKNOWN }) return listOf(first) + rest
