@@ -41,7 +41,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 /** An error whose message is ready to show to the user. */
-class UserError(message: String) : Exception(message)
+open class UserError(message: String) : Exception(message)
 
 /** Text and image work: Claude when an API key is saved, on-device otherwise. Call from a background thread. */
 class Brain(private val context: Context) {

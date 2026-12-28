@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.view.Display
@@ -38,8 +39,12 @@ import android.widget.TextView
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+
+/** The control is missing now but may appear once the app finishes loading. */
+private class NotOnScreen(message: String) : UserError(message)
 
 /** Draws the floating microphone and carries out commands in whichever app is open. */
 class XryService : AccessibilityService() {
@@ -51,7 +56,9 @@ class XryService : AccessibilityService() {
     private var bubble: View? = null
     private var panel: View? = null
     private var tts: TextToSpeech? = null
-    private var scrolling = false
+    private var current: Future<*>? = null
+    @Volatile private var commandId = 0
+    @Volatile private var scrolling = false
     private var scrollMillis = 3000L
     private val hidePanel = Runnable { closePanel() }
 
@@ -81,22 +88,32 @@ class XryService : AccessibilityService() {
 
     // ---- Commands ----
 
+    /** A new command replaces the running one, so a slow translation never blocks the next request. Main thread only. */
     fun run(command: String) {
+        current?.cancel(true)
+        val id = ++commandId
         show("… $command")
-        worker.execute {
+        current = worker.submit {
             try {
                 var steps = Commands.parse(command)
                 if (steps.any { it.action == Action.UNKNOWN } && brain.hasKey) steps = brain.plan(command)
                 if (steps.isEmpty()) throw UserError("ما فهمت الأمر")
                 steps.forEachIndexed { i, step ->
-                    if (i > 0) Thread.sleep(if (steps[i - 1].action == Action.OPEN) 2000 else 500)
-                    execute(step)
+                    if (i > 0) Thread.sleep(700)
+                    // An app opened by the previous step may still be loading, so keep looking for its controls.
+                    val deadline = SystemClock.uptimeMillis() + if (i > 0) 8000 else 0
+                    while (true) {
+                        try { execute(step); break } catch (e: NotOnScreen) {
+                            if (SystemClock.uptimeMillis() >= deadline) throw e
+                            Thread.sleep(400)
+                        }
+                    }
                 }
-            } catch (e: UserError) {
-                toast(e.message!!)
             } catch (e: InterruptedException) {
-                // The service is shutting down.
+                // Replaced by a newer command, or the service is shutting down.
             } catch (e: Exception) {
+                if (id != commandId) return@submit // The network client reports a cancellation as an I/O error.
+                if (e is UserError) { toast(e.message!!); return@submit }
                 Log.e("Xry", "Command failed", e)
                 toast("صار خطأ: ${e.message}")
             }
@@ -166,7 +183,7 @@ class XryService : AccessibilityService() {
 
     // ---- Reading and controlling the screen ----
 
-    private fun root() = rootInActiveWindow ?: throw UserError("ما أقدر أقرأ هذه الشاشة")
+    private fun root() = rootInActiveWindow ?: throw NotOnScreen("ما أقدر أقرأ هذه الشاشة")
 
     private fun walk(node: AccessibilityNodeInfo, visit: (AccessibilityNodeInfo) -> Unit) {
         if (!node.isVisibleToUser) return
@@ -187,7 +204,7 @@ class XryService : AccessibilityService() {
         var found: AccessibilityNodeInfo? = null
         walk(root) { if (found == null && it.isEditable) found = it }
         return found?.also { it.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
-            ?: throw UserError("ما لقيت مكان للكتابة. افتح خانة الكتابة أول")
+            ?: throw NotOnScreen("ما لقيت مكان للكتابة. افتح خانة الكتابة أول")
     }
 
     private fun type(text: String) {
@@ -213,13 +230,13 @@ class XryService : AccessibilityService() {
             if (exact == null && wanted in l) exact = n
             if (partial == null && l.any { wanted in it }) partial = n
         }
-        tap(exact ?: partial ?: throw UserError("ما لقيت «$label» بالشاشة"))
+        tap(exact ?: partial ?: throw NotOnScreen("ما لقيت «$label» بالشاشة"))
     }
 
     private fun send() {
         var found: AccessibilityNodeInfo? = null
         walk(root()) { n -> if (found == null && !n.isEditable && labels(n).any { it in SEND_LABELS }) found = n }
-        tap(found ?: throw UserError("ما لقيت زر الإرسال"))
+        tap(found ?: throw NotOnScreen("ما لقيت زر الإرسال"))
     }
 
     private fun tap(node: AccessibilityNodeInfo) {
@@ -235,7 +252,9 @@ class XryService : AccessibilityService() {
 
     private fun swipe(down: Boolean, millis: Long, done: ((Boolean) -> Unit)? = null) {
         val m = resources.displayMetrics
-        val x = m.widthPixels * 0.5f
+        // Drag beside the floating button, never across it.
+        val button = (bubble?.layoutParams as? WindowManager.LayoutParams)?.let { it.x + it.width / 2 } ?: 0
+        val x = m.widthPixels * if (abs(button - m.widthPixels / 2) < dp(60)) 0.2f else 0.5f
         // Keep the drag above the keyboard when it is open.
         val keyboard = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
             ?.let { w -> Rect().also(w::getBoundsInScreen).top } ?: m.heightPixels

@@ -18,6 +18,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
@@ -159,7 +160,15 @@ class MainActivity : Activity() {
         space(status)
         space(EditText(this).apply {
             hint = "أو اكتب الأمر هنا"; isSingleLine = true; imeOptions = EditorInfo.IME_ACTION_GO
-            setOnEditorActionListener { v, _, _ -> v.text.toString().trim().let { if (it.isNotEmpty()) run(it) }; v.text = ""; true }
+            setOnEditorActionListener { v, _, event ->
+                // A hardware Enter key reports both press and release; act once.
+                if (event == null || event.action == KeyEvent.ACTION_DOWN) {
+                    val command = v.text.toString().trim()
+                    v.text = ""
+                    if (command.isNotEmpty()) run(command)
+                }
+                true
+            }
         })
         micRow = card("") { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1) }
         serviceRow = card("") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
