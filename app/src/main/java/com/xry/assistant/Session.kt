@@ -114,6 +114,7 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
             }
             if (ink != null) {
                 prefs.pen = ink.width
+                Log.i("Xry", "Brush ${ink.width}, scale $scale")
                 if (abs(ink.width / width - 1) > 0.12f) strokes = plan(ink.width, paper)
                 width = ink.width; inkColor = ink.rgb
                 stage.note("قلمك سماكته ${"%.0f".format(width)} بكسل، ضبطت الرسمة عليه ✓")
@@ -192,7 +193,7 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
         val brush = (width / scale).coerceAtLeast(0.8f)
         // The preview is reused unless the brush differs or the real colours are only known now.
         val planned = if (job.style != Style.COLOR && abs(brush / job.brush - 1) < 0.08f) job.strokes
-        else Artist(job.image, job.detail, brush, job.look.merge, job.look.outline, job.look.vivid).run {
+        else Artist(job.image, job.detail, brush, job.look.merge, job.look.outline, job.look.vivid, STRAY / scale).run {
             draw(job.style, palette, paper, pour).also { filled = fills; this@Session.areas = areas }
         }
         return planned.map { it.placed(scale, rect.left.toFloat(), rect.top.toFloat()) }
@@ -445,6 +446,8 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
 
     private companion object {
         /** How far around the test line the screen is compared, so brushes of up to this radius are measured. */
+        /** How far, in screen pixels, touch sampling and measuring may put a line off its place. */
+        const val STRAY = 0.8f
         const val REACH = 90
     }
 }

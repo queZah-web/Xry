@@ -52,10 +52,11 @@ class Stroke(val points: FloatArray, val color: Int = -1, val fill: Fill? = null
  *
  * Pure Kotlin, so it runs in unit tests. [detail] is 0..1; [pen] is the brush width in the pixels of [image].
  * In COLOR, [merge] (0..1) is how readily similar neighbouring colours join,
- * [outline] adds the dark lines on top, and [vivid] strengthens colours before they are matched, so they do not turn grey or brown. [checkpoint] runs now and then and may throw to abandon the drawing.
+ * [outline] adds the dark lines on top, and [vivid] strengthens colours before they are matched, so they do not turn grey or brown. 
+ * Fill strokes lie closer by [slack], how far a drawn line may stray. [checkpoint] runs now and then and may throw to abandon the drawing.
  */
 class Artist(private val image: Pixels, private val detail: Float, private val pen: Float,
-    private val merge: Float = 0.5f, private val outline: Boolean = true, private val vivid: Float = 1.25f, private val checkpoint: () -> Unit = {}) {
+    private val merge: Float = 0.5f, private val outline: Boolean = true, private val vivid: Float = 1.25f, private val slack: Float = 0f, private val checkpoint: () -> Unit = {}) {
     /** The palette colour planned for each pixel, or -1 where the canvas stays empty. Set by a COLOR drawing. */
     var areas: IntArray? = null
         private set
@@ -555,7 +556,7 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
     /** Parallel brush strokes over [inside], which may also cross short stretches of [over]. Horizontal unless [upright]. */
     private fun rows(color: Int, inside: (Int) -> Boolean, over: (Int) -> Boolean, inset: Float = pen / 2, upright: Boolean = false): List<Stroke> {
         val result = mutableListOf<Stroke>()
-        val row = max(1f, pen * 0.8f)
+        val row = max(1f, pen * 0.8f - slack)
         val wide = if (upright) h else w; val tall = if (upright) w else h
         var y = row / 2
         while (y < tall) {
