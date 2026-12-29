@@ -15,11 +15,14 @@ import kotlin.math.min
 /** What the studio hands over. [strokes] were planned for a brush [brush] wide, in the pixels of [image]. */
 class Job(
     val image: Pixels, val preview: android.graphics.Bitmap, val strokes: List<Stroke>, val brush: Float,
-    val style: Style, val detail: Float,
+    val look: Look,
     /** The brush width in screen pixels set by hand, or 0 to measure it. */
     val pen: Float,
     val speed: Speed,
-)
+) {
+    val style get() = look.style
+    val detail get() = look.detail
+}
 
 /** What a session needs from the phone. [play] and [shoot] are asynchronous and must be called on the main thread by the host. */
 interface Stage {
@@ -35,7 +38,8 @@ interface Stage {
     /** Shows that drawing is on hold; [reason] is null when the user paused it. */
     fun paused(percent: Int, reason: String?)
     fun note(text: String)
-    fun finished(message: String?)
+    /** The drawing ended. With [more], [Session.resume] checks and tidies it once more. */
+    fun finished(message: String?, more: Boolean)
 }
 
 /** Draws one job from start to end on its own thread: sets up the brush, draws, checks the result and repairs it. */
@@ -48,6 +52,9 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
     @Volatile var paused = false
         private set
     @Volatile private var stopped = false
+    /** The drawing is done and only waits for the user to ask for more tidying. */
+    @Volatile var resting = false
+        private set
     private val wake = Semaphore(0)
     private var tool = Tool.UNKNOWN
     private var color = -1
@@ -62,7 +69,19 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
 
     override fun run() {
         val message = try {
-            draw()
+            val end = draw()
+            while (canTidy) {
+                resting = true; paused = true
+                wake.drainPermits()
+                stage.finished(end(), true)
+                wake.acquire()
+                if (stopped) return
+                resting = false; pausing = false
+                nap(300)
+                tool = Tool.UNKNOWN; color = -1
+                polish(true)
+            }
+            end()
         } catch (e: Stopped) {
             return
         } catch (e: InterruptedException) {
@@ -71,10 +90,11 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
             Log.e("Xry", "Drawing failed", e)
             "صار خطأ أثناء الرسم"
         }
-        if (!stopped) stage.finished(message)
+        if (!stopped) stage.finished(message, false)
     }
 
-    private fun draw(): String {
+    /** Draws everything and returns a function that words the result. */
+    private fun draw(): () -> String {
         stage.note("أجهّز القلم والرسمة…")
         select(Tool.BRUSH)
         val measure = job.pen == 0f && stage.canSee
@@ -83,11 +103,10 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
         var paper = Artist.WHITE
         if (stage.canSee && job.style == Style.COLOR) shot(rect)?.let { paper = common(it) }
         var strokes = plan(width, paper)
-        if (strokes.isEmpty()) return "ما لقيت خطوطًا بهذه الصورة. زد التفاصيل أو اختر صورة أوضح"
-        val blank = if (stage.canSee) shot(rect) else null
-        var ink: Ink? = null
+        if (strokes.isEmpty()) return { "ما لقيت خطوطًا بهذه الصورة. زد التفاصيل أو اختر صورة أوضح" }
+        blank = if (stage.canSee) shot(rect) else null
         if (measure && blank != null) {
-            ink = probe(strokes)
+            var ink = probe(strokes)
             if (ink != null && game.sizes.isEmpty() && ink.width > ideal() * 2) {
                 hold("القلم سميك (${"%.0f".format(ink.width)} بكسل) والتفاصيل راح تضيع. الأحسن: اضغط تراجع باللعبة، صغّر القلم إلى ${"%.0f".format(ideal())} تقريبًا، ثم إكمال")
                 // Measured on another line, because this one may still be there under the thinner brush.
@@ -96,16 +115,73 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
             if (ink != null) {
                 prefs.pen = ink.width
                 if (abs(ink.width / width - 1) > 0.12f) strokes = plan(ink.width, paper)
-                width = ink.width
+                width = ink.width; inkColor = ink.rgb
                 stage.note("قلمك سماكته ${"%.0f".format(width)} بكسل، ضبطت الرسمة عليه ✓")
                 nap(900)
             }
         }
         val whole = Plan(strokes, job.speed, stage.sampleMs)
         total = max(1, whole.millis)
-        paint(whole)
-        val fixed = if (blank != null) repair(strokes, blank, width, ink?.rgb) else 0
-        return if (fixed > 0) "خلصت الرسمة ✓ وصلّحت $fixed خط ناقص" else "خلصت الرسمة ✓"
+        brush = width; drawn = strokes
+        // Colours are checked and tidied before the outlines go on top.
+        val lines = strokes.drop(filled)
+        if (areas != null) {
+            paint(Plan(strokes.take(filled), job.speed, stage.sampleMs))
+            polish(false)
+            if (lines.isNotEmpty()) paint(Plan(lines, job.speed, stage.sampleMs))
+        } else paint(whole)
+        if (blank != null) fixed += repair()
+        return { "خلصت الرسمة ✓" + (if (tidied > 0) "\nدمجت $tidied مكان بين الألوان" else "") + if (fixed > 0) "\nوصلّحت $fixed خط ناقص" else "" }
+    }
+
+    // What is needed to check the drawing again later.
+    private var drawn = emptyList<Stroke>()
+    private var areas: IntArray? = null
+    private var filled = 0
+    private var brush = 1f
+    private var blank: Pixels? = null
+    private var inkColor: Int? = null
+    private var fixed = 0
+    private var tidied = 0
+    private val canTidy get() = areas != null && blank != null
+
+    /** Covers gaps and ridges between the colours. With [finished] the outlines are already there: they are left alone and mended after. */
+    private fun polish(finished: Boolean) {
+        val plan = areas ?: return
+        val clear = blank ?: return
+        val left = max(0, rect.left); val top = max(0, rect.top)
+        val over = BooleanArray(clear.rgb.size)
+        if (finished) {
+            val r = brush.toInt() + 1
+            // The outlines' pixels, found by walking along them.
+            for (s in drawn.drop(filled)) for (i in 2 until s.points.size step 2) {
+                val x0 = s.points[i - 2]; val y0 = s.points[i - 1]; val x1 = s.points[i]; val y1 = s.points[i + 1]
+                val steps = max(1, (hypot(x1 - x0, y1 - y0) / 2).toInt())
+                for (k in 0..steps) {
+                    val cx = (x0 + (x1 - x0) * k / steps - left).toInt(); val cy = (y0 + (y1 - y0) * k / steps - top).toInt()
+                    for (y in max(0, cy - r)..min(clear.h - 1, cy + r)) for (x in max(0, cx - r)..min(clear.w - 1, cx + r)) over[y * clear.w + x] = true
+                }
+            }
+        }
+        val target = IntArray(clear.rgb.size) {
+            val x = ((it % clear.w + left - rect.left) / scale).toInt(); val y = ((it / clear.w + top - rect.top) / scale).toInt()
+            if (x in 0 until job.image.w && y in 0 until job.image.h) plan[y * job.image.w + x] else -1
+        }
+        val before = spent; val whole = total
+        repeat(2) {
+            stage.note("أدمج الألوان وأسد الفراغات…")
+            val now = settled(rect) ?: return
+            if (now.w != clear.w || now.h != clear.h) return
+            val strokes = Screen.tidy(target, palette, now, brush) { over[it] }
+            Log.i("Xry", "Tidying ${strokes.size} places")
+            if (strokes.isEmpty()) return@repeat
+            val work = Plan(strokes.map { it.placed(1f, left.toFloat(), top.toFloat()) }, job.speed, stage.sampleMs)
+            total = max(1, work.millis); spent = 0
+            paint(work)
+            tidied += strokes.size
+        }
+        spent = before; total = whole
+        if (finished) fixed += repair()
     }
 
     /** A brush that suits this drawing: thinner for more detail, but never too thin to fill the frame. */
@@ -116,7 +192,9 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
         val brush = (width / scale).coerceAtLeast(0.8f)
         // The preview is reused unless the brush differs or the real colours are only known now.
         val planned = if (job.style != Style.COLOR && abs(brush / job.brush - 1) < 0.08f) job.strokes
-        else Artist(job.image, job.detail, brush).draw(job.style, palette, paper, pour)
+        else Artist(job.image, job.detail, brush, job.look.merge, job.look.outline, job.look.vivid).run {
+            draw(job.style, palette, paper, pour).also { filled = fills; this@Session.areas = areas }
+        }
         return planned.map { it.placed(scale, rect.left.toFloat(), rect.top.toFloat()) }
     }
 
@@ -244,7 +322,9 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
         return false
     }
 
-    private fun repair(strokes: List<Stroke>, blank: Pixels, width: Float, ink: Int?): Int {
+    private fun repair(): Int {
+        val blank = blank ?: return 0
+        val strokes = drawn; val ink = inkColor
         // Single dots are too small to judge, and without a palette or a measured ink there is nothing to compare with.
         if (job.style == Style.DOTS || (ink == null && job.style != Style.COLOR)) return 0
         val local = strokes.map { it.placed(1f, -max(0, rect.left).toFloat(), -max(0, rect.top).toFloat()) }
@@ -254,7 +334,7 @@ class Session(private val job: Job, private val rect: Rect, private val game: Ga
             stage.note("أفحص الرسمة وأصلّح الناقص…")
             val now = settled(rect) ?: return fixed
             if (now.w != blank.w || now.h != blank.h) return fixed
-            val missing = Screen.missing(local, width, now.w, now.h, { if (it.color >= 0) palette[it.color] else ink!! }, { x, y -> now.rgb[y * now.w + x] }, { x, y -> blank.rgb[y * now.w + x] })
+            val missing = Screen.missing(local, brush, now.w, now.h, { if (it.color >= 0) palette[it.color] else ink!! }, { x, y -> now.rgb[y * now.w + x] }, { x, y -> blank.rgb[y * now.w + x] })
             // So much missing means the page moved or the brush is see-through; drawing again would only add mess.
             if (missing.isEmpty() || missing.sumOf { it.length.toDouble() } > length * 0.4) return fixed
             Log.i("Xry", "Repairing ${missing.size} strokes")

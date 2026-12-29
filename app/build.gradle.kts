@@ -10,8 +10,8 @@ android {
         applicationId = "com.xry.assistant"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "3.0"
+        versionCode = 4
+        versionName = "4.0"
         // Phones are ARM; -Pemulator adds the desktop emulator.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") + if (project.hasProperty("emulator")) listOf("x86_64") else emptyList() }
     }

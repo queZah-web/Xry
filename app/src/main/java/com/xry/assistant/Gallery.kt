@@ -6,8 +6,11 @@ import android.graphics.BitmapFactory
 import org.json.JSONObject
 import java.io.File
 
-/** How a picture is turned into a drawing. */
-data class Look(val style: Style = Style.SHADED, val detail: Float = 0.6f, val cut: Boolean = false, val face: Boolean = true)
+/** How a picture is turned into a drawing. [merge], [vivid] and [outline] are those of [Artist]; [light] (-1..1) brightens or darkens it. */
+data class Look(
+    val style: Style = Style.SHADED, val detail: Float = 0.6f, val cut: Boolean = false, val face: Boolean = true,
+    val merge: Float = 0.5f, val vivid: Float = 1.25f, val outline: Boolean = true, val light: Float = 0f,
+)
 
 class Saved(val id: String, val title: String, val look: Look, private val dir: File) {
     fun thumb(): Bitmap? = BitmapFactory.decodeFile(File(dir, "$id.jpg").path)
@@ -21,7 +24,8 @@ class Gallery(context: Context) {
     fun list(): List<Saved> = dir.listFiles { f -> f.extension == "json" }.orEmpty().sortedByDescending { it.name }.mapNotNull { f ->
         runCatching {
             val o = JSONObject(f.readText())
-            Saved(f.nameWithoutExtension, o.getString("title"), Look(Style.valueOf(o.getString("style")), o.getDouble("detail").toFloat(), o.getBoolean("cut"), o.getBoolean("face")), dir)
+            Saved(f.nameWithoutExtension, o.getString("title"), Look(Style.valueOf(o.getString("style")), o.getDouble("detail").toFloat(), o.getBoolean("cut"), o.getBoolean("face"),
+                o.optDouble("merge", 0.5).toFloat(), o.optDouble("vivid", 1.25).toFloat(), o.optBoolean("outline", true), o.optDouble("light", 0.0).toFloat()), dir)
         }.getOrNull()
     }
 
@@ -33,7 +37,8 @@ class Gallery(context: Context) {
         File(dir, "$id.jpg").outputStream().use { small.compress(Bitmap.CompressFormat.JPEG, 90, it) }
         // Written last, so a half-saved drawing is never listed.
         File(dir, "$id.json").writeText(
-            JSONObject().put("title", title).put("style", look.style.name).put("detail", look.detail.toDouble()).put("cut", look.cut).put("face", look.face).toString()
+            JSONObject().put("title", title).put("style", look.style.name).put("detail", look.detail.toDouble()).put("cut", look.cut).put("face", look.face)
+                .put("merge", look.merge.toDouble()).put("vivid", look.vivid.toDouble()).put("outline", look.outline).put("light", look.light.toDouble()).toString()
         )
         // Drawing the same picture again replaces its earlier entry.
         val new = File(dir, "$id.png")

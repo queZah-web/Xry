@@ -65,6 +65,36 @@ class ScreenTest {
         assertTrue("$wrong wrong", wrong < 1200)
     }
 
+    @Test fun brushedColoursTouchWithoutGaps() {
+        val artist = Artist(scene, 0.5f, 4f, outline = false)
+        val strokes = artist.draw(Style.COLOR, palette)
+        assertEquals(strokes.size, artist.fills)
+        val paper = Paper(240, 240, 4f)
+        strokes.forEach { paper.brush(it, palette[it.color]) }
+        // Deep inside each colour and on the border the two share, nothing stays white.
+        val bare = paper.rgb.indices.count { i ->
+            val x = i % 240; val y = i / 240
+            paper.rgb[i] == 0xFFFFFF && (-2..2).all { dy -> (-2..2).all { dx -> scene.rgb[(y + dy).coerceIn(0, 239) * 240 + (x + dx).coerceIn(0, 239)] != 0xFFFFFF } }
+        }
+        assertTrue("$bare bare", bare < 12)
+    }
+
+    @Test fun tidiesGapsBetweenColours() {
+        val target = IntArray(200 * 100) { if (it % 200 < 100) 1 else 2 }
+        val paper = Paper(200, 100, 4f)
+        for (i in target.indices) paper.rgb[i] = palette[target[i]]
+        // A pale ridge on the border, a scratch inside, and a harmless mixture of both colours.
+        for (y in 5..94) { paper.rgb[y * 200 + 99] = 0xF0E8E8; paper.rgb[y * 200 + 40] = 0xFFFFFF }
+        paper.rgb[50 * 200 + 100] = 0x804088
+        val strokes = Screen.tidy(target, palette, paper.shot(), 4f) { false }
+        assertTrue("${strokes.size}", strokes.size in 2..6)
+        strokes.forEach { paper.brush(it, palette[it.color]) }
+        assertEquals(0, Screen.tidy(target, palette, paper.shot(), 4f) { false }.size)
+        assertTrue(target.indices.count { Screen.gap(paper.rgb[it], palette[target[it]]) > 60 } < 200)
+        // A page that looks nothing like the drawing is left alone.
+        assertEquals(0, Screen.tidy(target, palette, Paper(200, 100, 4f).shot(), 4f) { false }.size)
+    }
+
     @Test fun measuresTheBrush() {
         for (pen in listOf(3f, 7f, 18f)) for (path in listOf(floatArrayOf(60f, 60f, 60.5f, 60.5f), floatArrayOf(40f, 50f, 70f, 60f, 90f, 80f))) {
             val paper = Paper(130, 130, pen); val before = paper.shot()

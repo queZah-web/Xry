@@ -27,6 +27,11 @@ class Prefs(context: Context) {
         get() = prefs.getFloat("pen", 6f)
         set(value) = prefs.edit().putFloat("pen", value).apply()
 
+    /** The game coloured last, whose real colours previews use. */
+    var lastGame: String
+        get() = prefs.getString("last", null).orEmpty()
+        set(value) = prefs.edit().putString("last", value).apply()
+
     fun game(id: String): Game = prefs.getString("game:$id", null)?.let { runCatching { Game.parse(it) }.getOrNull() } ?: Game()
 
     fun saveGame(id: String, game: Game) = prefs.edit().putString("game:$id", game.json()).apply()

@@ -69,7 +69,9 @@ class XryService : AccessibilityService(), Stage {
     /** A pop-up or another app taking over must not be drawn on. */
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
-        if (app != null && pkg != app && pkg != packageName) session?.pausing = true
+        if (app == null || pkg == app || pkg == packageName) return
+        val s = session ?: return
+        if (s.resting) finish(null) else s.pausing = true
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
@@ -227,6 +229,7 @@ class XryService : AccessibilityService(), Stage {
         frame = null
         val game = prefs.game(gameId).copy(frame = listOf(rect.left, rect.top, rect.width()))
         prefs.saveGame(gameId, game)
+        if (game.palette.isNotEmpty()) prefs.lastGame = gameId
         val s = Session(job, rect, game, prefs, this)
         session = s
         Thread(s, "xry-session").start()
@@ -293,7 +296,11 @@ class XryService : AccessibilityService(), Stage {
         showBar(reason ?: "موقوف مؤقتًا عند $percent%", buttons)
     }
 
-    override fun finished(message: String?) = live { finish(message) }
+    override fun finished(message: String?, more: Boolean) = live {
+        val s = session
+        if (more) showBar(message.orEmpty(), listOf("🧹 رتّبها أكثر" to { showBar("", emptyList()); s?.resume(); Unit }, "تمام" to { finish(null) }))
+        else finish(message)
+    }
 
     private fun finish(message: String?) {
         clear()

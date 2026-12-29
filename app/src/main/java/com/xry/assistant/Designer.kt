@@ -1,5 +1,10 @@
 package com.xry.assistant
 
+import com.caverock.androidsvg.SVGParseException
+import com.caverock.androidsvg.SVG
+import android.graphics.RectF
+import android.graphics.Color
+import android.graphics.Canvas
 import android.content.Context
 import android.graphics.Bitmap
 import com.anthropic.client.okhttp.AnthropicOkHttpClient
@@ -50,7 +55,17 @@ class Designer(context: Context) {
         val text = message.content().mapNotNull { it.text().orElse(null)?.text() }.joinToString("")
         val start = text.indexOf("<svg"); val end = text.lastIndexOf("</svg>")
         if (start < 0 || end < start) throw UserError("الذكاء ما أعطى رسمة. حاول مرة ثانية")
-        return Library.render(text.substring(start, end + 6), 1200)
+        return render(text.substring(start, end + 6), 1200)
+    }
+
+    private fun render(source: String, size: Int): Bitmap = try {
+        val svg = SVG.getFromString(source)
+        svg.setDocumentWidth("100%"); svg.setDocumentHeight("100%")
+        Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also {
+            Canvas(it).apply { drawColor(Color.WHITE); svg.renderToCanvas(this, RectF(0f, 0f, size.toFloat(), size.toFloat())) }
+        }
+    } catch (e: SVGParseException) {
+        throw UserError("الرسمة وصلت ناقصة. حاول مرة ثانية")
     }
 
     private companion object {

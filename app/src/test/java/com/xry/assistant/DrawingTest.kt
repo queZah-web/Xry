@@ -30,6 +30,16 @@ class DrawingTest {
         assertTrue(red.points().all { (x, y) -> x in 49f..151f && y in 49f..151f })
     }
 
+    @Test fun similarShadesMergeButRealEdgesStay() {
+        // A soft gradient beside a clearly different square.
+        val soft = picture { x, y -> if (x in 120..170 && y in 60..140) 0x2040D0 else (90 + x / 3).let { it shl 16 or (it shl 8) or it } }
+        val palette = intArrayOf(0x606060, 0x7F7F7F, 0x9A9A9A, 0x2040D0)
+        fun colors(merge: Float) = Artist(soft, 0.5f, 3f, merge, outline = false).run { draw(Style.COLOR, palette); areas!!.distinct() }
+        assertEquals(4, colors(0f).size)
+        assertTrue("${colors(1f)}", colors(1f).size < 4)
+        assertTrue(3 in colors(1f))
+    }
+
     @Test fun blankPictureDrawsNothing() =
         Style.entries.forEach { assertEquals(0, Artist(picture { _, _ -> 0xFFFFFF }, 1f, 3f).draw(it, intArrayOf(0), bucket = true).size) }
 

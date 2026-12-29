@@ -42,6 +42,8 @@ import android.widget.SeekBar
 import android.widget.TextView
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /** The studio, in three steps: choose a picture, tune the drawing, then draw it in another app. */
 class MainActivity : Activity() {
@@ -61,17 +63,21 @@ class MainActivity : Activity() {
     // Step 1
     private lateinit var input: EditText
     private lateinit var hint: TextView
-    private lateinit var sections: List<TextView>
     private val tiles = Tiles()
-    private var section = 0
+    /** Whether the grid shows the user's own drawings rather than search results. */
+    private var own = true
     private var searchId = 0
 
     // Step 2
     private lateinit var preview: PreviewView
     private lateinit var status: TextView
     private lateinit var styleChips: List<TextView>
-    private lateinit var detailBar: SeekBar
     private lateinit var showDetail: (Int) -> Unit
+    private lateinit var showMerge: (Int) -> Unit
+    private lateinit var showVivid: (Int) -> Unit
+    private lateinit var showLight: (Int) -> Unit
+    private lateinit var colorBox: View
+    private lateinit var outlineChip: TextView
     private lateinit var cutChip: TextView
     private lateinit var faceChip: TextView
     private var title = ""
@@ -104,7 +110,7 @@ class MainActivity : Activity() {
         listener = Listener(this, { text, final -> hint.text = text; if (final) search(Request.subject(text)) }, { hint.text = it })
         setContentView(build())
         step(0)
-        browse(if (gallery.list().isEmpty()) 1 else 0)
+        browse()
         if (state == null) receive(intent)
     }
 
@@ -164,55 +170,41 @@ class MainActivity : Activity() {
         if (listener.active) { listener.cancel(); hint.text = "" } else { hint.text = "🎤 قل شنو أرسم…"; listener.start() }
     }
 
-    /** Section 0 holds the user's own drawings, the others the built-in ones. */
-    private fun browse(index: Int) {
-        section = index
-        val id = ++searchId
-        mark(sections, index)
-        hint.text = ""
-        if (index == 0) {
-            val saved = gallery.list()
-            if (saved.isEmpty()) hint.text = "رسماتك تنحفظ هنا أول ما ترسم"
-            tiles.set(saved.map { s ->
-                Tile("g${s.id}", s.title, s::thumb, hold = {
-                    AlertDialog.Builder(this).setMessage("تحذف هذه الرسمة؟").setNegativeButton("لا", null)
-                        .setPositiveButton("احذف") { _, _ -> gallery.delete(s.id); if (section == 0) browse(0) }.show()
-                }) { open(s.title, s.look, s::picture) }
-            })
-            return
-        }
-        tiles.set(emptyList())
-        searcher.execute {
-            val found = Library.all(this).filter { it.group == index - 1 }.map(::tile)
-            runOnUiThread { if (id == searchId) tiles.set(found) }
-        }
+    /** Lists the user's own drawings. */
+    private fun browse() {
+        own = true
+        searchId++
+        val saved = gallery.list()
+        hint.text = if (saved.isEmpty()) "اختر صورة من هاتفك، أو ابحث بالاسم. رسماتك تنحفظ هنا" else "⭐ رسماتي"
+        tiles.set(saved.map { s ->
+            Tile("g${s.id}", s.title, s::thumb, hold = {
+                AlertDialog.Builder(this).setMessage("تحذف هذه الرسمة؟").setNegativeButton("لا", null)
+                    .setPositiveButton("احذف") { _, _ -> gallery.delete(s.id); if (own) browse() }.show()
+            }) { open(s.title, s.look, s::picture) }
+        })
     }
-
-    private fun tile(d: Drawing) = Tile("d${d.name}${d.group}", d.name, { d.render(180) }) { open(d.name, Look(Style.COLOR, 0.7f)) { trim(d.render(1200)) } }
 
     private fun search(name: String) {
         if (name.isEmpty()) { hint.text = "قل أو اكتب اسم شيء، مثل: أسد"; return }
         input.setText(name)
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(input.windowToken, 0)
         val id = ++searchId
-        mark(sections, -1); section = -1
+        own = false
         hint.text = "أدور «$name»…"
         val google = Tile("google", "صور Google", { null }) {
             val url = "https://www.google.com/search?udm=2&q=" + Uri.encode("$name رسم")
             try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: ActivityNotFoundException) { hint.text = "ما لقيت متصفح" }
         }
+        tiles.set(listOf(google))
         searcher.execute {
-            val own = Library.search(this, name).map(::tile)
-            runOnUiThread { if (id == searchId) { tiles.set(own + google); hint.text = "أدور بالإنترنت بعد…" } }
             var failure: String? = null
             val online = try { ImageSearch.find(name) } catch (e: UserError) { failure = e.message; emptyList() }
                 .map { f -> Tile(f.thumb, "", { ImageSearch.load(f.thumb) }) { open(name) { ImageSearch.load(f.full) } } }
             runOnUiThread {
                 if (id != searchId) return@runOnUiThread
-                tiles.set(own + online + google)
+                tiles.set(online + google)
                 hint.text = when {
-                    own.isEmpty() && online.isEmpty() -> (failure ?: "ما لقيت «$name»") + ". جرّب صور Google: شارك الصورة إلى Xry"
-                    failure != null -> "الإنترنت ما رد، بس هذه رسمات جاهزة"
+                    online.isEmpty() -> (failure ?: "ما لقيت «$name»") + ". جرّب صور Google: شارك الصورة إلى Xry"
                     else -> "اختر وحدة. وإذا تفتح صور Google، شارك الصورة إلى Xry"
                 }
             }
@@ -232,7 +224,7 @@ class MainActivity : Activity() {
         val text = EditText(this).apply { hint = "اكتب اسمك أو أي كلمة"; setText(input.text) }
         box.addView(text)
         val shown = ImageView(this).apply { adjustViewBounds = true; contentDescription = "معاينة الخط" }
-        var font = 0; var ornament = 1
+        var font = 0; var ornament = 0
         fun draw() { val t = text.text.toString().trim(); shown.setImageBitmap(Lettering.write(this, t.ifEmpty { "إكس راي" }, font, ornament)) }
         lateinit var fonts: List<TextView>; lateinit var ornaments: List<TextView>
         fonts = Lettering.FONTS.mapIndexed { i, f -> chip(f.first) { font = i; mark(fonts, i); draw() } }
@@ -260,7 +252,8 @@ class MainActivity : Activity() {
 
     private fun accept(name: String, wanted: Look, b: Bitmap) {
         title = name; original = b; look = wanted
-        showDetail((look.detail * 100).toInt())
+        showDetail((look.detail * 100).roundToInt()); showMerge((look.merge * 100).roundToInt())
+        showVivid(((look.vivid - 1) * 200).roundToInt()); showLight((look.light * 50).roundToInt() + 50)
         change(b)
         step(1)
     }
@@ -319,8 +312,11 @@ class MainActivity : Activity() {
         if (look.face && facesOf !== source) { faces = Vision(this).faces(out); facesOf = source }
         if (look.cut && subjectOf !== source) { subject = Vision(this).subject(out); subjectOf = source }
         val shape = if (look.cut) subject!!.let { m -> FloatArray(m.size) { ((m[it] - 0.35f) / 0.3f).coerceIn(0f, 1f) } } else null
+        // A gentle curve that keeps pure black and white.
+        val curve = IntArray(256) { (255 * (it / 255f).pow(2f.pow(-1.2f * look.light))).roundToInt() }
         for (i in data.indices) {
             var rgb = data[i] and 0xFFFFFF
+            if (look.light != 0f) rgb = (curve[rgb shr 16] shl 16) or (curve[rgb shr 8 and 255] shl 8) or curve[rgb and 255]
             if (shape != null) {
                 fun mix(shift: Int) = (255 + ((rgb shr shift and 255) - 255) * shape[i]).toInt() shl shift
                 rgb = mix(16) or mix(8) or mix(0)
@@ -344,17 +340,19 @@ class MainActivity : Activity() {
                 return@background
             }
             val scale = resources.displayMetrics.widthPixels * 0.8f / pixels.w
+            // The colours of the game used last show best what will come out.
+            val palette = prefs.game(prefs.lastGame).palette.map { it.rgb }.toIntArray().takeIf { it.size > 1 } ?: Artist.PREVIEW_PALETTE
             val brush = ((if (hand > 0) hand else prefs.pen) / scale).coerceAtLeast(0.8f)
             // A newer choice makes this preview pointless, so it stops midway.
             val strokes = try {
-                Artist(pixels, want.detail, brush) { if (id != previewId) throw CancellationException() }.draw(want.style, Artist.PREVIEW_PALETTE)
+                Artist(pixels, want.detail, brush, want.merge, want.outline, want.vivid) { if (id != previewId) throw CancellationException() }.draw(want.style, palette)
             } catch (e: CancellationException) { return@background }
-            val bitmap = PreviewView.render(pixels.w, pixels.h, strokes, brush)
+            val bitmap = PreviewView.render(pixels.w, pixels.h, strokes, brush, palette)
             val time = Plan(strokes.map { it.placed(scale, 0f, 0f) }, sp, 16).millis
             runOnUiThread {
                 if (id != previewId) return@runOnUiThread
-                job = Job(pixels, bitmap, strokes, brush, want.style, want.detail, hand, sp)
-                preview.show(bitmap, strokes, brush)
+                job = Job(pixels, bitmap, strokes, brush, want, hand, sp)
+                preview.show(bitmap, strokes, brush, palette)
                 val face = if (pixels.focus != null) "  •  🙂 وجه" else ""
                 status.text = "${strokes.size} خط  •  الوقت تقريبًا ${XryService.clock(time)}$face"
                 summary.text = "«$title»  •  ${STYLES[want.style.ordinal]}\nالوقت تقريبًا ${XryService.clock(time)}" +
@@ -396,7 +394,7 @@ class MainActivity : Activity() {
         box.addView(TextView(this).apply { text = "المفتاح يُحفظ مشفّرًا داخل هاتفك. استخدامه يُحسب على حسابك في platform.claude.com" })
         box.addView(button("🎮 انسَ كل الألعاب اللي تعلّمتها") { prefs.forgetGames(); android.widget.Toast.makeText(this, "تم", android.widget.Toast.LENGTH_SHORT).show() }, spaced(16))
         box.addView(TextView(this).apply {
-            text = "الرسمات الجاهزة: OpenMoji (openmoji.org)، رخصة CC BY-SA 4.0\nالأسماء العربية: Unicode CLDR\nالخطوط: Aref Ruqaa، Rakkas، Lemonada، Reem Kufi، رخصة OFL"
+            text = "الخطوط: Aref Ruqaa، Rakkas، Lemonada، Reem Kufi، رخصة OFL"
             textSize = 12f
         }, spaced(16))
         AlertDialog.Builder(this).setTitle("الإعدادات").setView(ScrollView(this).apply { addView(box) }).setNegativeButton("إلغاء", null)
@@ -454,13 +452,15 @@ class MainActivity : Activity() {
             s.background = card(if (i == index) BLUE else DARK, 24)
             s.setTextColor(if (i == index) Color.WHITE else Color.parseColor(GREY))
         }
-        if (index == 0 && section == 0) browse(0)
+        if (index == 0 && own) browse()
         markDrawing()
     }
 
     private fun markLook() {
         mark(styleChips, look.style.ordinal)
         cutChip.background = card(if (look.cut) BLUE else DARK); faceChip.background = card(if (look.face) BLUE else DARK)
+        outlineChip.background = card(if (look.outline) BLUE else DARK)
+        colorBox.visibility = if (look.style == Style.COLOR) View.VISIBLE else View.GONE
     }
 
     private fun markDrawing() {
@@ -479,6 +479,14 @@ class MainActivity : Activity() {
             override fun onStartTrackingTouch(s: SeekBar) {}
             override fun onStopTrackingTouch(s: SeekBar) = refresh()
         })
+    }
+
+    /** Adds a labelled slider from 0 to 100 and returns a function that moves it. */
+    private fun LinearLayout.percentBar(name: String, words: (Int) -> String, change: (Int) -> Unit): (Int) -> Unit {
+        val label = heading("")
+        val bar = slider(100, 0) { label.text = "$name: ${words(it)}"; change(it) }.apply { contentDescription = name }
+        addView(label); addView(bar)
+        return { bar.progress = it; label.text = "$name: ${words(it)}" }
     }
 
     private fun build(): View {
@@ -523,8 +531,6 @@ class MainActivity : Activity() {
             button("✍️ خط وزخرفة") { lettering() },
             button("✨ صمّم") { design() },
         ))
-        sections = (listOf("⭐ رسماتي") + Library.GROUPS).mapIndexed { i, t -> chip(t) { browse(i) } }
-        addView(strip(sections))
         this@MainActivity.hint = TextView(context).apply { textSize = 13f; setTextColor(Color.parseColor("#C9D0E4")); layoutParams = spaced(8) }
         addView(this@MainActivity.hint)
         addView(GridView(context).apply {
@@ -555,11 +561,16 @@ class MainActivity : Activity() {
             addView(heading("أسلوب الرسم"))
             styleChips = STYLES.mapIndexed { i, t -> chip(t) { look = look.copy(style = Style.entries[i]); refresh() } }
             addView(strip(styleChips))
-            val label = heading("")
-            showDetail = { label.text = "التفاصيل: $it%"; detailBar.progress = it }
-            addView(label)
-            detailBar = slider(100, 60) { look = look.copy(detail = it / 100f); showDetail(it) }
-            addView(detailBar)
+            showDetail = percentBar("التفاصيل", { "$it%" }) { look = look.copy(detail = it / 100f) }
+            colorBox = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                showMerge = percentBar("دمج الألوان المتقاربة", { if (it == 0) "بدون" else "$it%" }) { look = look.copy(merge = it / 100f) }
+                showVivid = percentBar("قوة الألوان", { "$it%" }) { look = look.copy(vivid = 1 + it / 200f) }
+                outlineChip = button("✏️ حدود سوداء فوق الألوان") { look = look.copy(outline = !look.outline); refresh() }
+                addView(outlineChip, spaced(12))
+            }
+            addView(colorBox)
+            showLight = percentBar("إضاءة الصورة", { if (it == 50) "عادية" else if (it > 50) "أفتح ${(it - 50) * 2}%" else "أغمق ${(50 - it) * 2}%" }) { look = look.copy(light = (it - 50) / 50f) }
             addView(button("التالي ←", BLUE) { step(2) }.apply { textSize = 17f }, spaced(16))
         })
     }

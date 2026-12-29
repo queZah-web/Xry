@@ -19,6 +19,7 @@ import kotlin.math.min
 class PreviewView(context: Context) : View(context) {
     private var strokes = emptyList<Stroke>()
     private var brush = 1f
+    private var palette = Artist.PREVIEW_PALETTE
     private var still: Bitmap? = null
     private var moving: Bitmap? = null
     private var stroke = 0
@@ -30,7 +31,7 @@ class PreviewView(context: Context) : View(context) {
     /** Shows a plain picture, or nothing. */
     fun show(picture: Bitmap?) { strokes = emptyList(); still = picture; moving = null; invalidate() }
 
-    fun show(drawing: Bitmap, strokes: List<Stroke>, brush: Float) { this.strokes = strokes; this.brush = brush; still = drawing; moving = null; invalidate() }
+    fun show(drawing: Bitmap, strokes: List<Stroke>, brush: Float, palette: IntArray) { this.strokes = strokes; this.palette = palette; this.brush = brush; still = drawing; moving = null; invalidate() }
 
     fun play() {
         val s = still ?: return
@@ -48,7 +49,7 @@ class PreviewView(context: Context) : View(context) {
             val p = strokes[stroke].points
             val from = point
             while (left > 0 && point + 3 < p.size) { left -= hypot(p[point + 2] - p[point], p[point + 3] - p[point + 1]); point += 2 }
-            draw(c, strokes[stroke], brush, from, point)
+            draw(c, strokes[stroke], brush, palette, from, point)
             if (point + 3 >= p.size) { stroke++; point = 0; left -= 2 }
         }
         if (stroke == strokes.size) moving = null
@@ -68,10 +69,10 @@ class PreviewView(context: Context) : View(context) {
         const val SCALE = 1.5f
         private const val FRAMES = 300
 
-        fun render(w: Int, h: Int, strokes: List<Stroke>, brush: Float): Bitmap {
+        fun render(w: Int, h: Int, strokes: List<Stroke>, brush: Float, palette: IntArray): Bitmap {
             val out = Bitmap.createBitmap((w * SCALE).toInt(), (h * SCALE).toInt(), Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out).apply { drawColor(Color.WHITE); scale(SCALE, SCALE) }
-            for (s in strokes) draw(canvas, s, brush, 0, s.points.size - 2)
+            for (s in strokes) draw(canvas, s, brush, palette, 0, s.points.size - 2)
             return out
         }
 
@@ -79,10 +80,10 @@ class PreviewView(context: Context) : View(context) {
             Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
         }
 
-        private fun draw(c: Canvas, s: Stroke, brush: Float, from: Int, to: Int) {
+        private fun draw(c: Canvas, s: Stroke, brush: Float, palette: IntArray, from: Int, to: Int) {
             val p = paint.get()!!
             p.strokeWidth = brush
-            p.color = if (s.color < 0) Color.BLACK else Artist.PREVIEW_PALETTE[s.color] or (0xFF shl 24)
+            p.color = if (s.color < 0) Color.BLACK else palette[s.color] or (0xFF shl 24)
             val path = Path().apply { moveTo(s.points[from], s.points[from + 1]); for (i in from + 2..to step 2) lineTo(s.points[i], s.points[i + 1]) }
             c.drawPath(path, p)
         }

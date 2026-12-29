@@ -51,9 +51,17 @@ class Stroke(val points: FloatArray, val color: Int = -1, val fill: Fill? = null
  * DOTS: blue-noise stippling. ONE_LINE: a single spiral that swings with the darkness.
  *
  * Pure Kotlin, so it runs in unit tests. [detail] is 0..1; [pen] is the brush width in the pixels of [image].
- * [checkpoint] runs now and then and may throw to abandon the drawing.
+ * In COLOR, [merge] (0..1) is how readily similar neighbouring colours join,
+ * [outline] adds the dark lines on top, and [vivid] strengthens colours before they are matched, so they do not turn grey or brown. [checkpoint] runs now and then and may throw to abandon the drawing.
  */
-class Artist(private val image: Pixels, private val detail: Float, private val pen: Float, private val checkpoint: () -> Unit = {}) {
+class Artist(private val image: Pixels, private val detail: Float, private val pen: Float,
+    private val merge: Float = 0.5f, private val outline: Boolean = true, private val vivid: Float = 1.25f, private val checkpoint: () -> Unit = {}) {
+    /** The palette colour planned for each pixel, or -1 where the canvas stays empty. Set by a COLOR drawing. */
+    var areas: IntArray? = null
+        private set
+    /** How many of the strokes drawn last are fills; the outlines follow them. */
+    var fills = 0
+        private set
     private val w = image.w
     private val h = image.h
     private val gray = stretch(FloatArray(w * h) { luma(image.rgb[it]) })
@@ -62,7 +70,11 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
     fun draw(style: Style, palette: IntArray = intArrayOf(), paper: Int = WHITE, bucket: Boolean = false): List<Stroke> = when (style) {
         Style.LINES -> lines(detail)
         Style.SHADED -> lines(detail * 0.6f) + shading()
-        Style.COLOR -> fills(palette, paper, bucket) + lines(detail * 0.7f).map { Stroke(it.points, darkest(palette)) }
+        Style.COLOR -> {
+            val painted = fills(palette, paper, bucket)
+            fills = painted.size
+            painted + if (outline) lines(detail * 0.7f).map { Stroke(it.points, darkest(palette)) } else emptyList()
+        }
         Style.MANGA -> manga()
         Style.PENCIL -> lines(detail * 0.7f) + pencil()
         Style.DOTS -> dots(2500 + (4000 * detail).toInt()).map { (x, y) -> Stroke(floatArrayOf(x, y, x + 0.5f, y + 0.5f)) }
@@ -442,84 +454,179 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         val colors = palette + paper
         val labs = colors.map(::lab)
         val smooth = List(3) { c -> blur(FloatArray(w * h) { (image.rgb[it] shr (16 - 8 * c) and 255).toFloat() }, 1.1f - 0.5f * detail) }
+        val source = HashMap<Int, FloatArray>()
         val nearest = HashMap<Int, Int>()
-        var index = IntArray(w * h) { i ->
-            val rgb = (smooth[0][i].toInt() shl 16) or (smooth[1][i].toInt() shl 8) or smooth[2][i].toInt()
-            nearest.getOrPut(rgb and 0xFCFCFC) { val p = lab(rgb); labs.indices.minByOrNull { k -> distance(p, labs[k]) }!! }
-        }
+        val tint = IntArray(w * h) { i -> ((smooth[0][i].toInt() shl 16) or (smooth[1][i].toInt() shl 8) or smooth[2][i].toInt()) and 0xFCFCFC }
+        fun closest(p: FloatArray) = labs.indices.minByOrNull { k -> distance(p, labs[k]) }!!
+        var index = IntArray(w * h) { i -> nearest.getOrPut(tint[i]) { closest(source.getOrPut(tint[i]) { lab(tint[i]).also { it[1] *= vivid; it[2] *= vivid } }) } }
         repeat(2) { index = majority(index, colors.size, max(1, (pen / 2).toInt())) }
+        if (merge > 0) blend(index, { source[tint[it]]!! }, ::closest)
         absorbSpecks(index, colors.size, (pen * pen * (20 - 14 * detail)).toInt())
-        val areas = IntArray(colors.size).also { a -> index.forEach { a[it]++ } }
-        val order = palette.indices.filter { areas[it] > 0 && distance(labs[it], labs.last()) > 5f }.sortedByDescending { areas[it] }
+        val sizes = IntArray(colors.size).also { a -> index.forEach { a[it]++ } }
+        val order = palette.indices.filter { sizes[it] > 0 && distance(labs[it], labs.last()) > 5f }.sortedByDescending { sizes[it] }
         val rank = IntArray(colors.size) { order.indexOf(it) }
+        areas = IntArray(w * h) { if (rank[index[it]] < 0) -1 else index[it] }
         val result = mutableListOf<Stroke>()
         for ((turn, c) in order.withIndex()) {
             checkpoint()
-            if (bucket) result += pour(index, c)
-            // Run straight across details that a later colour will cover, instead of lifting the brush.
-            else result += rows(c, { index[it] == c }, { rank[index[it]] > turn })
+            // Paint reaches a little under the colours that come later, so no gap can open between neighbours.
+            val away = depths { index[it] != c }
+            val under = if (bucket) pen * 0.5f else pen
+            result += paint(c, { away[it] == 0f || (rank[index[it]] > turn && away[it] <= under) }, { rank[index[it]] > turn }, bucket)
         }
         return result
     }
 
-    /** Horizontal brush strokes over [inside], which may also cross short stretches of [over]. */
-    private fun rows(color: Int, inside: (Int) -> Boolean, over: (Int) -> Boolean): List<Stroke> {
+    /**
+     * Joins neighbouring areas whose real colours are nearly alike, so that soft shading does not break into stripes and patches.
+     * Two areas join when the picture loses little by it for the length of border that disappears (Mumford–Shah).
+     */
+    private fun blend(index: IntArray, colorAt: (Int) -> FloatArray, closest: (FloatArray) -> Int) {
+        checkpoint()
+        val label = IntArray(w * h) { -1 }
+        val stack = IntArray(w * h)
+        class Area(var n: Float, val sum: FloatArray, var care: Float) { val near = HashMap<Int, Int>(); var version = 0; var joined = false }
+        val list = ArrayList<Area>()
+        for (start in index.indices) {
+            if (label[start] >= 0) continue
+            val id = list.size
+            val area = Area(0f, FloatArray(3), 0f)
+            var n = 0; var at = 0
+            stack[n++] = start; label[start] = id
+            while (at < n) {
+                val i = stack[at++]
+                val p = colorAt(i)
+                for (k in 0..2) area.sum[k] += p[k]
+                area.care += image.focus?.get(i) ?: 0f
+                val x = i % w
+                fun visit(j: Int) { if (label[j] < 0 && index[j] == index[start]) { label[j] = id; stack[n++] = j } }
+                if (x > 0) visit(i - 1); if (x < w - 1) visit(i + 1); if (i >= w) visit(i - w); if (i < w * (h - 1)) visit(i + w)
+            }
+            area.n = n.toFloat()
+            list += area
+        }
+        fun touch(a: Int, b: Int) { if (a != b) { list[a].near.merge(b, 1, Int::plus); list[b].near.merge(a, 1, Int::plus) } }
+        for (i in index.indices) { if (i % w < w - 1) touch(label[i], label[i + 1]); if (i < w * (h - 1)) touch(label[i], label[i + w]) }
+        class Pair2(val cost: Float, val a: Int, val b: Int, val va: Int, val vb: Int)
+        val queue = java.util.PriorityQueue<Pair2>(compareBy { it.cost })
+        val most = merge * merge * 2600f
+        fun offer(a: Int, b: Int) {
+            val p = list[a]; val q = list[b]
+            var d = 0f
+            for (k in 0..2) { val e = p.sum[k] / p.n - q.sum[k] / q.n; d += e * e * if (k == 0) 1f else 2f }
+            // Faces keep their finer shades.
+            val care = 1 + 2 * (p.care + q.care) / (p.n + q.n)
+            val cost = p.n * q.n / (p.n + q.n) * d / p.near[b]!! * care
+            if (cost < most) queue += Pair2(cost, a, b, p.version, q.version)
+        }
+        for (a in list.indices) for (b in list[a].near.keys) if (a < b) offer(a, b)
+        val into = IntArray(list.size) { it }
+        var steps = 0
+        while (true) {
+            val next = queue.poll() ?: break
+            val p = list[next.a]; val q = list[next.b]
+            if (p.joined || q.joined || p.version != next.va || q.version != next.vb) continue
+            if (++steps % 256 == 0) checkpoint()
+            val (keep, gone) = if (p.near.size >= q.near.size) next.a to next.b else next.b to next.a
+            val k = list[keep]; val g = list[gone]
+            for (c in 0..2) k.sum[c] += g.sum[c]
+            k.n += g.n; k.care += g.care; k.version++; g.joined = true; into[gone] = keep
+            k.near.remove(gone)
+            for ((o, border) in g.near) if (o != keep) {
+                k.near.merge(o, border, Int::plus)
+                list[o].near.remove(gone); list[o].near.merge(keep, border, Int::plus)
+            }
+            for (o in k.near.keys) offer(keep, o)
+        }
+        fun root(i: Int): Int { var r = i; while (into[r] != r) { into[r] = into[into[r]]; r = into[r] }; return r }
+        // Untouched areas keep the colour chosen for them.
+        val fresh = IntArray(list.size) { -1 }
+        for (r in list.indices) if (!list[r].joined && list[r].version > 0) fresh[r] = closest(FloatArray(3) { list[r].sum[it] / list[r].n })
+        for (i in index.indices) { val c = fresh[root(label[i])]; if (c >= 0) index[i] = c }
+    }
+
+    /** Horizontal or vertical strokes over [inside], whichever way is quicker to draw. */
+    private fun straight(color: Int, inside: (Int) -> Boolean, over: (Int) -> Boolean, inset: Float): List<Stroke> {
+        // Lifting the brush costs about as much as this many pixels of drawing.
+        fun cost(s: List<Stroke>) = s.sumOf { it.length.toDouble() + 150 }
+        return minOf(rows(color, inside, over, inset), rows(color, inside, over, inset, true), compareBy(::cost))
+    }
+
+    /** Parallel brush strokes over [inside], which may also cross short stretches of [over]. Horizontal unless [upright]. */
+    private fun rows(color: Int, inside: (Int) -> Boolean, over: (Int) -> Boolean, inset: Float = pen / 2, upright: Boolean = false): List<Stroke> {
         val result = mutableListOf<Stroke>()
         val row = max(1f, pen * 0.8f)
+        val wide = if (upright) h else w; val tall = if (upright) w else h
         var y = row / 2
-        while (y < h) {
-            val base = y.toInt() * w
+        while (y < tall) {
+            val line = y.toInt()
+            fun at(x: Int) = if (upright) x * w + line else line * w + x
             var x = 0
-            while (x < w) {
-                if (!inside(base + x)) { x++; continue }
+            while (x < wide) {
+                if (!inside(at(x))) { x++; continue }
                 val from = x
                 var end = x
-                while (x < w && (inside(base + x) || (over(base + x) && x - end < pen * 12))) {
-                    if (inside(base + x)) end = x
+                while (x < wide && (inside(at(x)) || (over(at(x)) && x - end < pen * 12))) {
+                    if (inside(at(x))) end = x
                     x++
                 }
                 x = end + 1
-                // Inset by half a brush so paint stays inside its area.
-                val a = from + pen / 2; val b = x - pen / 2
-                if (b > a) result += Stroke(floatArrayOf(a, y, b, y), color)
+                // Inset so the round ends stay inside their area.
+                val a = from + inset; val b = x - inset
+                if (b > a) result += Stroke(if (upright) floatArrayOf(y, a, y, b) else floatArrayOf(a, y, b, y), color)
             }
             y += row
         }
         return result
     }
 
-    /** Paints colour [c] by closing a wall around each large area and tapping inside it with the bucket; the rest by brush. */
-    private fun pour(index: IntArray, c: Int): List<Stroke> {
-        val depth = depths { index[it] == c }
+    /**
+     * Covers [inside] with colour [c]: large parts by paint bucket, then smooth edges and straight strokes for the rest.
+     * Straight strokes may run across short stretches of [over], which a later colour covers.
+     */
+    private fun paint(c: Int, inside: (Int) -> Boolean, over: (Int) -> Boolean, bucket: Boolean): List<Stroke> {
+        val depth = depths(inside)
         val core = BooleanArray(w * h) { depth[it] > pen / 2 }
         val walls = mutableListOf<Stroke>(); val taps = mutableListOf<Stroke>()
-        val poured = BooleanArray(w * h)
+        val done = BooleanArray(w * h)
+        if (bucket) for (part in parts(core)) {
+            val seed = part.maxByOrNull { depth[it] }!!
+            // A bucket costs a couple of seconds, so it must save more brushing than that, and needs room for the tap.
+            if (part.size < pen * pen * 60 || depth[seed] < pen * 2.5f) continue
+            val mask = BooleanArray(w * h); for (i in part) { mask[i] = true; done[i] = true }
+            walls += contours(mask).map { Stroke(it, c) }
+            val x = seed % w + 0.5f; val y = seed / w + 0.5f
+            taps += Stroke(floatArrayOf(x, y, x, y), c, Fill(part.size.toFloat(), rows(c, { mask[it] }, { false })))
+        }
+        // Buckets stop at the soft inner edge of the walls and leave a pale hairline, which one more pass covers.
+        val inner = if (taps.isEmpty()) emptyList() else contours(BooleanArray(w * h) { done[it] && depth[it] > pen * 0.95f }).map { Stroke(it, c) }
+        val rest = BooleanArray(w * h) { core[it] && !done[it] }
+        val edges = contours(rest).map { Stroke(it, c) }
+        val open = { i: Int -> rest[i] && depth[i] > pen * 0.9f }
+        val centre = depths { !rest[it] }
+        val slivers = rows(c, { inside(it) && !done[it] && depth[it] <= pen && centre[it] > pen / 2 + 0.5f }, { false })
+        // The walls already cover half a brush on either side of the poured parts.
+        val far = if (taps.isEmpty()) null else depths { !done[it] }
+        return walls + edges + straight(c, open, over, 0f) + slivers.filter { s -> far == null || far[s.points[1].toInt() * w + s.points[0].toInt()] > pen / 2 } + taps + inner
+    }
+
+    /** The connected parts of [m], each as its list of pixels. */
+    private fun parts(m: BooleanArray): List<IntArray> {
         val seen = BooleanArray(w * h)
         val stack = IntArray(w * h)
-        for (start in core.indices) {
-            if (!core[start] || seen[start]) continue
-            var n = 0; var at = 0; var seed = start
+        val result = mutableListOf<IntArray>()
+        for (start in m.indices) {
+            if (!m[start] || seen[start]) continue
+            var n = 0; var at = 0
             stack[n++] = start; seen[start] = true
             while (at < n) {
                 val i = stack[at++]
-                if (depth[i] > depth[seed]) seed = i
-                if (i % w > 0 && core[i - 1] && !seen[i - 1]) { seen[i - 1] = true; stack[n++] = i - 1 }
-                if (i % w < w - 1 && core[i + 1] && !seen[i + 1]) { seen[i + 1] = true; stack[n++] = i + 1 }
-                if (i >= w && core[i - w] && !seen[i - w]) { seen[i - w] = true; stack[n++] = i - w }
-                if (i < w * (h - 1) && core[i + w] && !seen[i + w]) { seen[i + w] = true; stack[n++] = i + w }
+                fun visit(j: Int) { if (m[j] && !seen[j]) { seen[j] = true; stack[n++] = j } }
+                if (i % w > 0) visit(i - 1); if (i % w < w - 1) visit(i + 1); if (i >= w) visit(i - w); if (i < w * (h - 1)) visit(i + w)
             }
-            // A bucket costs a couple of seconds, so it must save more brushing than that, and needs room for the tap.
-            if (n < pen * pen * 60 || depth[seed] < pen * 2.5f) continue
-            val part = BooleanArray(w * h); for (k in 0 until n) { part[stack[k]] = true; poured[stack[k]] = true }
-            walls += contours(part).map { Stroke(it, c) }
-            val x = seed % w + 0.5f; val y = seed / w + 0.5f
-            taps += Stroke(floatArrayOf(x, y, x, y), c, Fill(n.toFloat(), rows(c, { part[it] }, { false })))
+            result += stack.copyOf(n)
         }
-        // Buckets stop at the soft inner edge of the walls and leave a pale hairline, which one more pass covers.
-        val inner = contours(BooleanArray(w * h) { poured[it] && depth[it] > pen * 0.95f }).map { Stroke(it, c) }
-        // The walls already cover half a brush on either side of the poured cores.
-        val far = depths { !poured[it] }
-        return walls + rows(c, { index[it] == c && far[it] > pen / 2 + 0.5f }, { false }) + taps + inner
+        return result
     }
 
     /** Repaints connected areas smaller than [least] pixels with the colour most common around them. */
