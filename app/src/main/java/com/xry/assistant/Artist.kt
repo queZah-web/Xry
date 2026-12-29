@@ -602,7 +602,8 @@ class Artist(private val image: Pixels, private val detail: Float, private val p
         val inner = if (taps.isEmpty()) emptyList() else contours(BooleanArray(w * h) { done[it] && depth[it] > pen * 0.95f }).map { Stroke(it, c) }
         val rest = BooleanArray(w * h) { core[it] && !done[it] }
         val edges = contours(rest).map { Stroke(it, c) }
-        val open = { i: Int -> rest[i] && depth[i] > pen * 0.9f }
+        // The edge stroke covers up to one brush width deep and rows are 0.8 apart, so starting any deeper could leave a hairline.
+        val open = { i: Int -> rest[i] && depth[i] > pen * 0.65f }
         val centre = depths { !rest[it] }
         val slivers = rows(c, { inside(it) && !done[it] && depth[it] <= pen && centre[it] > pen / 2 + 0.5f }, { false })
         // The walls already cover half a brush on either side of the poured parts.
